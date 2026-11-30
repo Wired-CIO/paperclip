@@ -1,7 +1,9 @@
 import { attentionRunHistory } from "../services/attention-provider-limits.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { projectColumnPredicate } from "../services/project-visibility.js";
 import { Router, type Request } from "express";
-import type { Db } from "@paperclipai/db";
+import { sql } from "drizzle-orm";
+import { issues, type Db } from "@paperclipai/db";
 import {
   ATTENTION_SOURCE_KINDS,
   DECISION_HISTORY_SCOPES,
@@ -30,7 +32,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { validate } from "../middleware/validate.js";
 import { z } from "zod";
 import { badRequest, HttpError } from "../errors.js";
-import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertCompanyAccess, getActorInfo, issueListProjectVisibility } from "./authz.js";
 import { cancelApprovalAndNotify } from "./approvals.js";
 import { withdrawIssueThreadInteractionAndNotify } from "./issues.js";
 
@@ -101,7 +103,14 @@ export function attentionRoutes(
       res.status(429).json({ error: "Run history rate limit exceeded", retryAfterSeconds: rate.retryAfterSeconds });
       return;
     }
-    res.json(await attentionRunHistory(db, companyId, await issueReadSqlCondition(db, req.actor), before?.data));
+    // The history names tasks (identifier, title), so tasks in projects hidden
+    // from this member by project visibility are excluded the same way the
+    // task lists are (WIR-1184).
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    const visibility = await issueListProjectVisibility(req, db, companyId);
+    res.json(await attentionRunHistory(db, companyId, visibility
+      ? sql<boolean>`(${readCondition} and ${projectColumnPredicate(visibility, issues.projectId)})`
+      : readCondition, before?.data));
   });
 
   router.get("/companies/:companyId/attention/history", async (req, res) => {
