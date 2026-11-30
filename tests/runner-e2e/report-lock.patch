@@ -1,5 +1,5 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index ad688a5c9..976ae4b84 100644
+index ad688a5c9..686a793a5 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
 @@ -131,6 +131,9 @@ importers:
@@ -107,15 +107,7 @@ index ad688a5c9..976ae4b84 100644
    iconv-lite@0.7.3:
      resolution: {integrity: sha512-IKXpvIzjnC9XTAUbVBcMfGS0EPaIXtW6v+zr+RRp+hqULEpo0owZax6wyRwPOJbWbzjYspQwusTsfVr0ifh4uQ==}
      engines: {node: '>=0.10.0'}
-@@ -8261,7 +8314,6 @@ packages:
- 
-   opencode-ai@1.18.34:
-     resolution: {integrity: sha512-9WUS2T0t4HHDVzXvuwTHF0nvhXvZ9mQ0r+ozCvKdJu0LVoQpOzqAW4qWTC3ygNc5Oedcc7j+Oct24JYlQYnySA==}
--    cpu: [arm64, x64]
-     os: [darwin, linux, win32]
-     hasBin: true
- 
-@@ -8385,6 +8437,9 @@ packages:
+@@ -8385,6 +8438,9 @@ packages:
    path-to-regexp@8.3.0:
      resolution: {integrity: sha512-7jdwVIRtsP8MYpdXSwOS0YdD0Du+qOoF/AEPIt88PcCFrZCzx41oxku1jD88hZBwbNUIEfpqvuhjFaMAqMTWnA==}
  
@@ -125,7 +117,7 @@ index ad688a5c9..976ae4b84 100644
    pathval@2.0.1:
      resolution: {integrity: sha512-//nshmD55c46FuFw26xV/xFAaB5HF9Xdap7HJBBnrKdAd6/GxDBaNA1870O79+9ueg61cZLSVc+OaFlfmObYVQ==}
      engines: {node: '>= 14.16'}
-@@ -8936,6 +8991,9 @@ packages:
+@@ -8936,6 +8992,9 @@ packages:
      resolution: {integrity: sha512-6x6dK6zJdpTzF4sQeNYxwtvBzf6Eg4GtlesS94HOvTudUeyK2WXAaIfmDgsyslYrRBeFIlsi54AYsFGUuhmvrQ==}
      engines: {node: '>= 0.4'}
  
@@ -135,7 +127,7 @@ index ad688a5c9..976ae4b84 100644
    signal-exit@3.0.7:
      resolution: {integrity: sha512-wnD2ZE+l+SPC/uoS0vXeE9L1+0wuaMqKlfz9AMUo38JsyLSBWSFcHR1Rri62LZc12vLr1gb3jl7iwQhgwpAbGQ==}
  
-@@ -8976,6 +9034,9 @@ packages:
+@@ -8976,6 +9035,9 @@ packages:
      resolution: {integrity: sha512-wPldCk3asibAjQ/kziWQQt1Wh3PgDFpC0XpwclzKcdT1vql6KeYxf5LIt4nlFkUeR8WuphYMKqUA56X4rjbfgQ==}
      engines: {node: '>=10.16.0'}
  
@@ -145,7 +137,7 @@ index ad688a5c9..976ae4b84 100644
    standardwebhooks@1.1.1:
      resolution: {integrity: sha512-bCbX9ZEyFkWPsRz7Bl3NuQUJohmwGSev/yhr7vhaGPlc4AfIrspIRa6cPTBuI1ItmrTDJ4d/S2hCsfe4+vQGnQ==}
  
-@@ -9104,6 +9165,9 @@ packages:
+@@ -9104,6 +9166,9 @@ packages:
    tiny-invariant@1.3.3:
      resolution: {integrity: sha512-+FbBPE1o9QAYvviau/qC5SE3caw21q3xkvWKBtja5vgqOWIHHJ3ioaq1VPfn/Szqctz2bU/oYeKd9/z5BL+PVg==}
  
@@ -155,7 +147,7 @@ index ad688a5c9..976ae4b84 100644
    tinybench@6.2.0:
      resolution: {integrity: sha512-78U2TlB2CnVenajOFzf3BKSm0J6oz5L0NV7g32LCPccvYc0lbWvys4d3uUUCS2B1N8PAf2+aekR8i1KbC3HO7Q==}
      engines: {node: '>=20.0.0'}
-@@ -9120,6 +9184,10 @@ packages:
+@@ -9120,6 +9185,10 @@ packages:
      resolution: {integrity: sha512-op4nsTR47R6p0vMUUoYl/a+ljLFVtlfaXkLQmqfLR1qHma1h/ysYk4hEXZ880bf2CYgTskvTa/e196Vd5dDQXw==}
      engines: {node: '>=14.0.0'}
  
@@ -166,7 +158,7 @@ index ad688a5c9..976ae4b84 100644
    tinyspy@4.0.6:
      resolution: {integrity: sha512-u8KszXvGfU68hVcZpRHKG28T0krMuv2G5nDhiHaMLen/gIuFEgIJhaJuO69qjnXg5paSrbPMFfx3brNuN8eVSg==}
      engines: {node: '>=14.0.0'}
-@@ -9443,6 +9511,46 @@ packages:
+@@ -9443,6 +9512,46 @@ packages:
        yaml:
          optional: true
  
@@ -213,7 +205,7 @@ index ad688a5c9..976ae4b84 100644
    vitest@5.0.3:
      resolution: {integrity: sha512-xMw97S3rjdtj5dkVat7jCsqWBpvchs3RlpQctUqwJD0KkERk40vz2fJ77lDwW/Vzh/pk18eItYAzkodhSes3jQ==}
      engines: {node: ^22.12.0 || ^24.0.0 || >=26.0.0}
-@@ -9530,6 +9638,11 @@ packages:
+@@ -9530,6 +9639,11 @@ packages:
      engines: {node: '>= 8'}
      hasBin: true
  
@@ -225,7 +217,7 @@ index ad688a5c9..976ae4b84 100644
    why-is-node-running@3.2.1:
      resolution: {integrity: sha512-Tb2FUhB4vUsGQlfSquQLYkApkuPAFQXGFzxWKHHumVz2dK+X1RUm/HnID4+TfIGYJ1kTcwOaCk/buYCEJr6YjQ==}
      engines: {node: '>=20.11'}
-@@ -14355,6 +14468,23 @@ snapshots:
+@@ -14355,6 +14469,23 @@ snapshots:
        chai: 5.3.3
        tinyrainbow: 2.0.0
  
@@ -249,7 +241,7 @@ index ad688a5c9..976ae4b84 100644
    '@vitest/mocker@5.0.3(vite@6.4.3(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)(yaml@2.9.1))':
      dependencies:
        '@jridgewell/trace-mapping': 0.3.31
-@@ -14377,10 +14507,28 @@ snapshots:
+@@ -14377,10 +14508,28 @@ snapshots:
      dependencies:
        tinyrainbow: 2.0.0
  
@@ -278,7 +270,7 @@ index ad688a5c9..976ae4b84 100644
    '@vitest/spy@5.0.3': {}
  
    '@vitest/utils@3.2.4':
-@@ -14389,6 +14537,12 @@ snapshots:
+@@ -14389,6 +14538,12 @@ snapshots:
        loupe: 3.2.1
        tinyrainbow: 2.0.0
  
@@ -291,7 +283,7 @@ index ad688a5c9..976ae4b84 100644
    '@vladfrangu/async_event_emitter@2.4.7': {}
  
    '@webcontainer/env@1.1.1': {}
-@@ -14629,7 +14783,7 @@ snapshots:
+@@ -14629,7 +14784,7 @@ snapshots:
        content-type: 1.0.5
        debug: 4.4.3
        http-errors: 2.0.1
@@ -300,7 +292,7 @@ index ad688a5c9..976ae4b84 100644
        on-finished: 2.4.1
        qs: 6.15.0
        raw-body: 3.0.2
-@@ -15754,10 +15908,6 @@ snapshots:
+@@ -15754,10 +15909,6 @@ snapshots:
      dependencies:
        safer-buffer: 2.1.2
  
@@ -311,7 +303,7 @@ index ad688a5c9..976ae4b84 100644
    iconv-lite@0.7.3:
      dependencies:
        safer-buffer: 2.1.2
-@@ -16991,6 +17141,8 @@ snapshots:
+@@ -16991,6 +17142,8 @@ snapshots:
  
    path-to-regexp@8.3.0: {}
  
@@ -320,7 +312,7 @@ index ad688a5c9..976ae4b84 100644
    pathval@2.0.1: {}
  
    pg-cloudflare@1.3.0:
-@@ -17735,6 +17887,8 @@ snapshots:
+@@ -17735,6 +17888,8 @@ snapshots:
        side-channel-map: 1.0.1
        side-channel-weakmap: 1.0.2
  
@@ -329,7 +321,7 @@ index ad688a5c9..976ae4b84 100644
    signal-exit@3.0.7: {}
  
    sisteransi@1.0.5: {}
-@@ -17775,6 +17929,8 @@ snapshots:
+@@ -17775,6 +17930,8 @@ snapshots:
        cpu-features: 0.0.10
        nan: 2.28.0
  
@@ -338,7 +330,7 @@ index ad688a5c9..976ae4b84 100644
    standardwebhooks@1.1.1:
      dependencies:
        '@stablelib/base64': 1.0.1
-@@ -17940,6 +18096,8 @@ snapshots:
+@@ -17940,6 +18097,8 @@ snapshots:
  
    tiny-invariant@1.3.3: {}
  
@@ -347,7 +339,7 @@ index ad688a5c9..976ae4b84 100644
    tinybench@6.2.0: {}
  
    tinyexec@1.3.1: {}
-@@ -17951,6 +18109,8 @@ snapshots:
+@@ -17951,6 +18110,8 @@ snapshots:
  
    tinyrainbow@2.0.0: {}
  
@@ -356,7 +348,7 @@ index ad688a5c9..976ae4b84 100644
    tinyspy@4.0.6: {}
  
    tldts-core@7.4.10: {}
-@@ -18227,6 +18387,46 @@ snapshots:
+@@ -18227,6 +18388,46 @@ snapshots:
        tsx: 4.23.15
        yaml: 2.9.1
  
@@ -403,7 +395,7 @@ index ad688a5c9..976ae4b84 100644
    vitest@5.0.3(@opentelemetry/api@1.9.1)(@types/node@24.13.3)(jsdom@30.0.1(@noble/hashes@2.4.0))(vite@6.4.3(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)(yaml@2.9.1)):
      dependencies:
        '@types/chai': 5.2.3
-@@ -18315,6 +18515,11 @@ snapshots:
+@@ -18315,6 +18516,11 @@ snapshots:
      dependencies:
        isexe: 2.0.0
  
