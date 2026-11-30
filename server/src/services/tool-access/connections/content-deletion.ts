@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, lte, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import {
   agentWakeupRequests,
   assets,
@@ -16,16 +16,36 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type {
-  ToolConnectionContentDeletion,
   ToolConnectionContentDeletionCounts,
+  ToolConnectionContentDeletionReason,
   ToolConnectionStoredContent,
 } from "@paperclipai/shared";
 import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../../run-log-store.js";
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
+import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RESULT_TEXT_KEYS, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
+import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
+import { forgetRunSessions, RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
+import {
+  initialContentDeletionProgress,
+  nextPhase,
+  requestConnectionContentDeletion,
+  openWorkWaitMs,
+  readProgress,
+  toDeletion,
+  type ContentDeletionActor,
+  type Progress,
+  type RunInProgress,
+} from "./content-deletion-request.js";
+
+export {
+  emptyContentDeletionCounts,
+  initialContentDeletionProgress,
+  requestConnectionContentDeletion,
+  type ContentDeletionActor,
+} from "./content-deletion-request.js";
 
 const BATCH_SIZE = 200;
 const EVENT_BATCH_SIZE = 1000;
@@ -35,7 +55,6 @@ const SETTLED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "
 const UNSETTLED_INVOCATION_STATUSES = ["pending", "authorized", "awaiting_approval", "executing"];
 const UNSETTLED_ACTION_REQUEST_STATUSES = ["pending", "approved", "executing"];
 const UNSETTLED_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
-const RESULT_TEXT_KEYS = ["summary", "result", "message", "text", "output", "content", "body"];
 const STRUCTURAL_EVENT_TYPES = [
   "lifecycle",
   "run.terminal",
@@ -50,24 +69,9 @@ const STRUCTURAL_EVENT_TYPES = [
   "harness.ready",
 ];
 
-type Phase = "invocations" | "events" | "auditEvents" | "appViews" | "deliveredResults" | "runs" | "done";
-const PHASES: Phase[] = ["invocations", "events", "auditEvents", "appViews", "deliveredResults", "runs", "done"];
 const RUN_BATCH_SIZE = 50;
 const DELIVERY_BATCH_SIZE = 50;
-const ISSUE_WAIT_MS = 60_000;
-const ISSUE_WAIT_MAX_MS = 5 * 60_000;
-const ISSUE_WAIT_LIMIT_MS = 24 * 60 * 60_000;
 
-type RunInProgress = { id: string; eventAfterId: number; changed: boolean; stage?: "events" | "log" };
-
-type Progress = {
-  phase: Phase;
-  cursor: { createdAt: string; id: string } | null;
-  runCursor: string | null;
-  currentRun: RunInProgress | null;
-  pendingRuns: string[];
-  counts: ToolConnectionContentDeletionCounts;
-};
 
 type DeletionRow = typeof toolConnectionContentDeletions.$inferSelect;
 type IssueDeletionRow = typeof issueConnectionContentDeletions.$inferSelect;
@@ -77,7 +81,7 @@ type JobActivity = Pick<LogActivityInput, "action" | "entityType" | "entityId" |
 type JobStore<Row extends JobRow> = {
   load(id: string): Promise<Row | undefined>;
   scope(row: Row): Scope;
-  waitMs(row: Row, progress: Progress): number | null;
+  waitMs(row: Row, open: number): number | null;
   save(tx: Db, row: Row, progress: Progress, waitMs: number | null): Promise<Row | undefined>;
   finish(tx: Db, row: Row, now: Date): Promise<Row | undefined>;
   activity(row: Row, counts: ToolConnectionContentDeletionCounts): JobActivity | null;
@@ -92,10 +96,11 @@ type Scope = {
   runIds: string[];
   invocationIds: string[];
   eventIds: string[];
+  createdAfter: Date | null;
 };
 
 function connectionScope(connection: { id: string; companyId: string }, cutoff: Date): Scope {
-  return { companyId: connection.companyId, cutoff, connectionId: connection.id, issueId: null, runIds: [], invocationIds: [], eventIds: [] };
+  return { companyId: connection.companyId, cutoff, connectionId: connection.id, issueId: null, runIds: [], invocationIds: [], eventIds: [], createdAfter: null };
 }
 
 export function uuidList(values: string[]): SQL {
@@ -110,6 +115,14 @@ function cutoffSql(column: SQL | typeof toolInvocations.createdAt, scope: Scope)
   return scope.cutoff ? sql`${column} <= ${scope.cutoff.toISOString()}::timestamptz` : undefined;
 }
 
+function cutoffOrEarlierCallSql(column: SQL, invocationId: SQL, scope: Scope) {
+  if (!scope.cutoff || !scope.connectionId) return cutoffSql(column, scope);
+  const cutoff = scope.cutoff.toISOString();
+  return sql`(${column} <= ${cutoff}::timestamptz or ${invocationId} in (select ${toolInvocations.id}::text from ${toolInvocations}
+    where ${toolInvocations.companyId} = ${scope.companyId} and ${toolInvocations.connectionId} = ${scope.connectionId}
+      and ${toolInvocations.createdAt} <= ${cutoff}::timestamptz))`;
+}
+
 function callsInScopeSql(scope: Scope, columns: { connectionId: SQL; runId: SQL; invocationId: SQL }): SQL {
   if (scope.connectionId) return sql`${columns.connectionId} = ${scope.connectionId}`;
   return sql`(${columns.runId} = any(${uuidList(scope.runIds)}) or ${columns.invocationId} = any(${uuidList(scope.invocationIds)}))`;
@@ -117,6 +130,11 @@ function callsInScopeSql(scope: Scope, columns: { connectionId: SQL; runId: SQL;
 
 function invocationsInScopeSql(scope: Scope) {
   return callsInScopeSql(scope, { connectionId: sql`${toolInvocations.connectionId}`, runId: sql`${toolInvocations.runId}`, invocationId: sql`${toolInvocations.id}` });
+}
+
+function wakeCarriesResultsSql(requestIds: SQL): SQL {
+  return sql`(${agentWakeupRequests.payload}->'toolActionRequestIds' ?| ${requestIds}
+    or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'toolActionRequestIds' ?| ${requestIds})`;
 }
 
 function savedResultSql(runId: SQL): SQL {
@@ -127,24 +145,9 @@ function savedResultSql(runId: SQL): SQL {
       and not exists (select 1 from company_logos link where link.asset_id = capture.asset_id))`;
 }
 
-export type ContentDeletionActor = { actorType: "user" | "agent" | "system"; actorId: string | null };
 
 class ProgressConflict extends Error {}
 
-export function emptyContentDeletionCounts(): ToolConnectionContentDeletionCounts {
-  return { toolCalls: 0, approvals: 0, auditEvents: 0, appViews: 0, runs: 0, runsInProgress: 0, itemsInProgress: 0 };
-}
-
-function readProgress(row: { progress: unknown }): Progress {
-  const raw = row.progress as Partial<Progress>;
-  const counts = { ...emptyContentDeletionCounts(), ...(raw.counts ?? {}) };
-  const phase = PHASES.includes(raw.phase as Phase) ? raw.phase as Phase : "invocations";
-  return { phase, cursor: raw.cursor ?? null, runCursor: raw.runCursor ?? null, currentRun: raw.currentRun ?? null, pendingRuns: raw.pendingRuns ?? [], counts };
-}
-
-function nextPhase(phase: Phase): Phase {
-  return PHASES[Math.min(PHASES.indexOf(phase) + 1, PHASES.length - 1)]!;
-}
 
 function listSql(values: string[]): SQL {
   return sql.join(values.map((value) => sql`${value}`), sql`, `);
@@ -180,15 +183,21 @@ export function runUsedToolsSql(companyId: string): SQL {
 
 export function runsWithStoredContentSql(scope: Scope): SQL {
   const resultText = sql.join(RESULT_TEXT_KEYS.map((key) =>
-    sql.raw(`jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.**.${key} ? (@.type() == "string" && @ != "")')`)), sql` or `);
+    sql.raw(`jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.**.${key} ? (@.type() == "string" && @ != "" && @ != "${DELETED_TEXT}")')`)), sql` or `);
   const inScope = scope.connectionId && scope.cutoff
     ? runsCallingConnectionSql({ ...scope, connectionId: scope.connectionId, cutoff: scope.cutoff })
     : sql`${heartbeatRuns.id} = any(${uuidList(scope.runIds)}) and ${runUsedToolsSql(scope.companyId)}`;
+  const answerCopiesRemainSql = sql`((jsonb_path_exists(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), 'lax $.** ? (@.schema == "paperclip.run_result.v1")')
+      and not coalesce(${heartbeatRuns.resultJson} ? ${RUN_ANSWER_COPIES_DELETED_MARKER}, false))
+    or (jsonb_typeof(${heartbeatRuns.runnerProfileJson} -> 'sessionCheckpoint') = 'object'
+      and not coalesce((${heartbeatRuns.runnerProfileJson} -> 'sessionCheckpoint') ? ${CHECKPOINT_CONTENT_DELETED_MARKER}, false)))`;
   return sql`${heartbeatRuns.companyId} = ${scope.companyId}
     and ${inScope}
     and (${savedResultSql(sql`${heartbeatRuns.id}`)} or ${heartbeatRuns.logRef} is not null or ${heartbeatRuns.logStore} is not null
       or ${heartbeatRuns.stdoutExcerpt} is not null or ${heartbeatRuns.stderrExcerpt} is not null
       or ${resultText}
+      or ${answerCopiesRemainSql}
+      or ${runCopiesRemainSql({ id: sql`${heartbeatRuns.id}`, companyId: sql`${heartbeatRuns.companyId}`, issueId: sql`${heartbeatRuns.issueId}`, error: sql`${heartbeatRuns.error}` })}
       or exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
         and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id} and ${contentEventSql()}))`;
 }
@@ -205,61 +214,6 @@ function clearedSummary(column: SQL, deletedAt: string): SQL {
     else ${column} || jsonb_build_object('summary', '', 'contentDeletedAt', ${deletedAt}::text) end`;
 }
 
-export function withoutActionResults(value: unknown, actionRequestIds: ReadonlySet<string>): { value: unknown; changed: boolean } {
-  let changed = false;
-  const walk = (node: unknown): unknown => {
-    if (Array.isArray(node)) return node.map(walk);
-    if (!node || typeof node !== "object") return node;
-    const record = node as Record<string, unknown>;
-    const next: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(record)) next[key] = walk(entry);
-    if (typeof record.actionRequestId === "string" && actionRequestIds.has(record.actionRequestId)
-      && typeof record.resultSummary === "string" && record.resultSummary !== "") {
-      next.resultSummary = "";
-      changed = true;
-    }
-    return next;
-  };
-  const result = walk(value);
-  return { value: changed ? result : value, changed };
-}
-
-export function withoutResultText(value: Record<string, unknown> | null): { value: Record<string, unknown> | null; changed: boolean } {
-  if (!value || typeof value !== "object") return { value, changed: false };
-  let changed = false;
-  const walk = (node: unknown, topLevel: boolean): unknown => {
-    if (Array.isArray(node)) return node.map((entry) => walk(entry, false));
-    if (!node || typeof node !== "object") return node;
-    const next: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(node as Record<string, unknown>)) {
-      if (RESULT_TEXT_KEYS.includes(key) && typeof entry === "string") {
-        if (entry !== "") changed = true;
-        if (!topLevel) next[key] = "";
-        else if (entry === "") next[key] = entry;
-        continue;
-      }
-      next[key] = walk(entry, false);
-    }
-    return next;
-  };
-  const next = walk(value, true) as Record<string, unknown>;
-  return { value: changed ? next : value, changed };
-}
-
-function toDeletion(row: DeletionRow): ToolConnectionContentDeletion {
-  return {
-    id: row.id,
-    status: row.status,
-    requestedAt: row.requestedAt.toISOString(),
-    completedAt: row.completedAt?.toISOString() ?? null,
-    retrying: row.status === "pending" && row.lastError !== null,
-    counts: readProgress(row).counts,
-  };
-}
-
-export function initialContentDeletionProgress(): Progress {
-  return { phase: "invocations", cursor: null, runCursor: null, currentRun: null, pendingRuns: [], counts: emptyContentDeletionCounts() };
-}
 
 export function createConnectionContentDeletion(db: Db, deps: {
   runLogStore: () => RunLogStore;
@@ -324,39 +278,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
     };
   }
 
-  async function request(connection: { id: string; companyId: string }, actor: ContentDeletionActor) {
-    return db.transaction(async (tx) => {
-      const pendingFor = () => tx
-        .select()
-        .from(toolConnectionContentDeletions)
-        .where(and(
-          eq(toolConnectionContentDeletions.companyId, connection.companyId),
-          eq(toolConnectionContentDeletions.connectionId, connection.id),
-          eq(toolConnectionContentDeletions.status, "pending"),
-        ))
-        .limit(1);
-      const [existing] = await pendingFor();
-      if (existing) return { deletion: toDeletion(existing), created: false };
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
-      const now = new Date();
-      const [created] = await tx
-        .insert(toolConnectionContentDeletions)
-        .values({
-          requestedAt: now,
-          createdAt: now,
-          updatedAt: now,
-          companyId: connection.companyId,
-          connectionId: connection.id,
-          requestedByActorType: actor.actorType,
-          requestedByActorId: actor.actorId,
-          progress: initialContentDeletionProgress() as unknown as Record<string, unknown>,
-        })
-        .onConflictDoNothing()
-        .returning();
-      if (created) return { deletion: toDeletion(created), created: true };
-      const [raced] = await pendingFor();
-      return { deletion: toDeletion(raced!), created: false };
-    });
+  async function request(connection: { id: string; companyId: string }, actor: ContentDeletionActor, reason: ToolConnectionContentDeletionReason = "requested") {
+    return requestConnectionContentDeletion(db, connection, actor, reason);
   }
 
   async function settledRunIds(tx: Db, runIds: string[]) {
@@ -365,6 +288,15 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .select({ id: heartbeatRuns.id })
       .from(heartbeatRuns)
       .where(and(inArray(heartbeatRuns.id, runIds), settledRunSql(sql`${heartbeatRuns.id}`)));
+    return new Set(rows.map((row) => row.id));
+  }
+
+  async function openRunIds(tx: Db, runIds: string[]) {
+    if (runIds.length === 0) return new Set<string>();
+    const rows = await tx
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(inArray(heartbeatRuns.id, runIds), sql`not ${settledRunSql(sql`${heartbeatRuns.id}`)}`));
     return new Set(rows.map((row) => row.id));
   }
 
@@ -399,8 +331,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .where(and(
         eq(agentWakeupRequests.companyId, scope.companyId),
         inArray(sql<string>`${agentWakeupRequests.payload}->>'issueId'`, issueIds),
-        sql`(${agentWakeupRequests.payload}->'toolActionRequestIds' ?| ${idList}
-          or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'toolActionRequestIds' ?| ${idList})`,
+        wakeCarriesResultsSql(idList),
       ))
       .for("update");
     for (const wake of wakes) {
@@ -449,6 +380,10 @@ export function createConnectionContentDeletion(db: Db, deps: {
         ))
         .returning({ id: toolInvocations.id });
       progress.counts.toolCalls += cleared.length;
+      await tx
+        .update(toolInvocations)
+        .set({ errorMessage: null })
+        .where(and(eq(toolInvocations.companyId, scope.companyId), inArray(toolInvocations.id, ids), isNotNull(toolInvocations.errorMessage)));
       const requests = await tx
         .select({ id: toolActionRequests.id, interactionId: toolActionRequests.interactionId, issueId: toolActionRequests.issueId, status: toolActionRequests.status })
         .from(toolActionRequests)
@@ -480,7 +415,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
                 then jsonb_set(jsonb_set(${issueThreadInteractions.payload} - 'detailsMarkdown', '{toolAction,previewMarkdown}', 'null'::jsonb), '{toolAction,argumentsSummaryJson}', 'null'::jsonb)
                 else ${issueThreadInteractions.payload} - 'detailsMarkdown' end` as never,
               result: sql`case when jsonb_typeof(${issueThreadInteractions.result}->'toolAction') = 'object'
-                then jsonb_set(${issueThreadInteractions.result}, '{toolAction,resultSummary}', 'null'::jsonb)
+                then jsonb_set(jsonb_set(${issueThreadInteractions.result}, '{toolAction,resultSummary}', 'null'::jsonb), '{toolAction,errorMessage}', 'null'::jsonb)
                 else ${issueThreadInteractions.result} end` as never,
             })
             .where(and(
@@ -489,7 +424,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
               sql`(${issueThreadInteractions.payload} ? 'detailsMarkdown'
                 or ${issueThreadInteractions.payload}->'toolAction'->>'previewMarkdown' is not null
                 or ${issueThreadInteractions.payload}->'toolAction'->>'argumentsSummaryJson' is not null
-                or ${issueThreadInteractions.result}->'toolAction'->>'resultSummary' is not null)`,
+                or ${issueThreadInteractions.result}->'toolAction'->>'resultSummary' is not null
+                or ${issueThreadInteractions.result}->'toolAction'->>'errorMessage' is not null)`,
             ));
         }
       }
@@ -506,7 +442,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .from(toolCallEvents)
       .where(and(
         eq(toolCallEvents.companyId, scope.companyId),
-        cutoffSql(sql`${toolCallEvents.createdAt}`, scope),
+        cutoffOrEarlierCallSql(sql`${toolCallEvents.createdAt}`, sql`${toolCallEvents.invocationId}::text`, scope),
         cursor ? sql`(${toolCallEvents.createdAt}, ${toolCallEvents.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)` : undefined,
         scope.connectionId
           ? callsInScopeSql(scope, { connectionId: sql`${toolCallEvents.connectionId}`, runId: sql`${toolCallEvents.runId}`, invocationId: sql`${toolCallEvents.invocationId}` })
@@ -535,6 +471,10 @@ export function createConnectionContentDeletion(db: Db, deps: {
         ))
         .returning({ id: toolCallEvents.id });
       progress.counts.auditEvents += cleared.length;
+      await tx
+        .update(toolCallEvents)
+        .set({ errorMessage: null })
+        .where(and(eq(toolCallEvents.companyId, scope.companyId), inArray(toolCallEvents.id, ids), isNotNull(toolCallEvents.errorMessage)));
     }
     const last = page[page.length - 1]!;
     progress.cursor = { createdAt: last.createdAt.toISOString(), id: last.id };
@@ -548,7 +488,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .from(toolAccessAuditEvents)
       .where(and(
         eq(toolAccessAuditEvents.companyId, scope.companyId),
-        cutoffSql(sql`${toolAccessAuditEvents.createdAt}`, scope),
+        cutoffOrEarlierCallSql(sql`${toolAccessAuditEvents.createdAt}`, sql`${toolAccessAuditEvents.details}->>'invocationId'`, scope),
+        scope.createdAfter ? sql`${toolAccessAuditEvents.createdAt} >= ${scope.createdAfter.toISOString()}::timestamptz` : undefined,
         cursor ? sql`(${toolAccessAuditEvents.createdAt}, ${toolAccessAuditEvents.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)` : undefined,
         scope.connectionId
           ? eq(toolAccessAuditEvents.connectionId, scope.connectionId)
@@ -561,8 +502,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
     if (page.length === 0) return true;
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const runIds = [...new Set(page.flatMap((row) => row.runId && uuid.test(row.runId) ? [row.runId] : []))];
-    const settledRuns = await settledRunIds(tx, runIds);
-    const ids = page.filter((row) => !row.runId || !uuid.test(row.runId) || settledRuns.has(row.runId)).map((row) => row.id);
+    const openRuns = await openRunIds(tx, runIds);
+    const ids = page.filter((row) => !row.runId || !uuid.test(row.runId) || !openRuns.has(row.runId)).map((row) => row.id);
     progress.counts.itemsInProgress += page.length - ids.length;
     if (ids.length > 0) {
       const cleared = await tx
@@ -592,7 +533,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .where(and(
         callsInScopeSql(scope, { connectionId: sql`${toolMcpAppViews.connectionId}`, runId: sql`${toolMcpAppViews.runId}`, invocationId: sql`${toolMcpAppViews.invocationId}` }),
         eq(toolMcpAppViews.companyId, scope.companyId),
-        cutoffSql(sql`${toolMcpAppViews.createdAt}`, scope),
+        cutoffOrEarlierCallSql(sql`${toolMcpAppViews.createdAt}`, sql`${toolMcpAppViews.invocationId}::text`, scope),
         progress.runCursor ? gt(toolMcpAppViews.id, progress.runCursor) : undefined,
       ))
       .orderBy(asc(toolMcpAppViews.id))
@@ -683,18 +624,40 @@ export function createConnectionContentDeletion(db: Db, deps: {
 
   async function finishRun(tx: Db, companyId: string, run: RunInProgress) {
     const [row] = await tx
-      .select({ stdoutExcerpt: heartbeatRuns.stdoutExcerpt, stderrExcerpt: heartbeatRuns.stderrExcerpt, resultJson: heartbeatRuns.resultJson })
+      .select({
+        agentId: heartbeatRuns.agentId,
+        issueId: heartbeatRuns.issueId,
+        createdAt: heartbeatRuns.createdAt,
+        error: heartbeatRuns.error,
+        sessionIdBefore: heartbeatRuns.sessionIdBefore,
+        sessionIdAfter: heartbeatRuns.sessionIdAfter,
+        stdoutExcerpt: heartbeatRuns.stdoutExcerpt,
+        stderrExcerpt: heartbeatRuns.stderrExcerpt,
+        resultJson: heartbeatRuns.resultJson,
+        runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)))
       .for("update");
     if (!row) return;
-    const result = withoutResultText(row.resultJson);
-    if (row.stdoutExcerpt === null && row.stderrExcerpt === null && !result.changed) return;
+    const text = withoutResultText(row.resultJson);
+    const result = withoutRunAnswers(text.value);
+    const checkpoint = withoutCheckpointAnswers(row.runnerProfileJson);
+    if (row.stdoutExcerpt !== null || row.stderrExcerpt !== null || row.error !== null || text.changed || result.changed || checkpoint.changed) run.changed = true;
     await tx
       .update(heartbeatRuns)
-      .set({ stdoutExcerpt: null, stderrExcerpt: null, resultJson: result.value as Record<string, unknown> | null })
+      .set({
+        stdoutExcerpt: null,
+        stderrExcerpt: null,
+        error: null,
+        resultJson: { ...(result.value && typeof result.value === "object" ? result.value as Record<string, unknown> : {}),
+          [RUN_CONTENT_DELETED_MARKER]: new Date().toISOString(), [RUN_ANSWER_COPIES_DELETED_MARKER]: new Date().toISOString() },
+        ...(checkpoint.changed ? { runnerProfileJson: checkpoint.value } : {}),
+      })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)));
-    run.changed = true;
+    await forgetRunInTrainingExamples(tx, companyId, run);
+    await forgetRunCopies(tx, companyId, run, row);
+    if (await forgetRunSessions(tx, companyId, run.id, row)) run.changed = true;
   }
 
   async function deliveredResultsStep(tx: Db, scope: Scope, progress: Progress) {
@@ -757,10 +720,14 @@ export function createConnectionContentDeletion(db: Db, deps: {
   const connectionJobs: JobStore<DeletionRow> = {
     load: async (id) => (await db.select().from(toolConnectionContentDeletions).where(eq(toolConnectionContentDeletions.id, id)))[0],
     scope: (row) => connectionScope({ id: row.connectionId, companyId: row.companyId }, row.requestedAt),
-    waitMs: () => null,
-    save: async (tx, row, progress) => (await tx
+    waitMs: (row, open) => row.reason === "requested" ? null : openWorkWaitMs(row, open, true),
+    save: async (tx, row, progress, waitMs) => (await tx
       .update(toolConnectionContentDeletions)
-      .set({ progress: progress as unknown as Record<string, unknown>, updatedAt: new Date() })
+      .set({
+        progress: progress as unknown as Record<string, unknown>,
+        updatedAt: new Date(),
+        notBefore: waitMs === null ? null : new Date(Date.now() + waitMs),
+      })
       .where(and(
         eq(toolConnectionContentDeletions.id, row.id),
         eq(toolConnectionContentDeletions.status, "pending"),
@@ -774,7 +741,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         eq(toolConnectionContentDeletions.id, row.id),
         eq(toolConnectionContentDeletions.status, "pending"),
         eq(toolConnectionContentDeletions.updatedAt, row.updatedAt),
-        sql`${toolConnectionContentDeletions.progress}->>'phase' = 'done'`,
+        sql`${toolConnectionContentDeletions.progress}->>'phase' = 'done' and coalesce(${toolConnectionContentDeletions.progress}->>'waiting', 'false') <> 'true'`,
       ))
       .returning())[0],
     activity: (row, counts) => ({ action: "tool_connection.content_deleted", entityType: "tool_connection", entityId: row.connectionId, details: { ...counts } }),
@@ -789,12 +756,9 @@ export function createConnectionContentDeletion(db: Db, deps: {
   const issueJobs: JobStore<IssueDeletionRow> = {
     load: async (id) => (await db.select().from(issueConnectionContentDeletions).where(eq(issueConnectionContentDeletions.id, id)))[0],
     scope: (row) => ({ companyId: row.companyId, cutoff: null, connectionId: null, issueId: row.issueId,
-      runIds: row.scope.runIds ?? [], invocationIds: row.scope.invocationIds ?? [], eventIds: row.scope.eventIds ?? [] }),
-    waitMs: (row, progress) => {
-      const waitedMs = Date.now() - row.requestedAt.getTime();
-      if (waitedMs >= ISSUE_WAIT_LIMIT_MS || progress.counts.itemsInProgress + progress.counts.runsInProgress === 0) return null;
-      return Math.min(Math.max(ISSUE_WAIT_MS, waitedMs / 10), ISSUE_WAIT_MAX_MS);
-    },
+      runIds: row.scope.runIds ?? [], invocationIds: row.scope.invocationIds ?? [], eventIds: row.scope.eventIds ?? [],
+      createdAfter: row.scope.createdAfter ? new Date(row.scope.createdAfter) : null }),
+    waitMs: (row, open) => openWorkWaitMs(row, open),
     save: async (tx, row, progress, waitMs) => (await tx
       .update(issueConnectionContentDeletions)
       .set({
@@ -815,7 +779,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         eq(issueConnectionContentDeletions.id, row.id),
         eq(issueConnectionContentDeletions.status, "pending"),
         eq(issueConnectionContentDeletions.updatedAt, row.updatedAt),
-        sql`${issueConnectionContentDeletions.progress}->>'phase' = 'done'`,
+        sql`${issueConnectionContentDeletions.progress}->>'phase' = 'done' and coalesce(${issueConnectionContentDeletions.progress}->>'waiting', 'false') <> 'true'`,
       ))
       .returning())[0],
     activity: (row, counts) => {
@@ -832,6 +796,30 @@ export function createConnectionContentDeletion(db: Db, deps: {
         .where(and(eq(issueConnectionContentDeletions.id, row.id), eq(issueConnectionContentDeletions.status, "pending")));
     },
   };
+
+  async function countOpenWork(tx: Db, scope: Scope) {
+    const calls = and(invocationsInScopeSql(scope), cutoffSql(sql`${toolInvocations.createdAt}`, scope))!;
+    const requestIds = sql`array(select ${toolActionRequests.id}::text from ${toolActionRequests}
+      join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId}
+      where ${toolActionRequests.companyId} = ${scope.companyId} and ${calls})`;
+    const runsInScope = scope.connectionId && scope.cutoff
+      ? runsCallingConnectionSql({ ...scope, connectionId: scope.connectionId, cutoff: scope.cutoff })
+      : sql`${heartbeatRuns.id} = any(${uuidList(scope.runIds)})`;
+    const [open] = await tx.execute<{ count: number }>(sql`select (
+      (select count(*) from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${scope.companyId}
+        and ${runsInScope} and not ${settledRunSql(sql`${heartbeatRuns.id}`)})
+      + (select count(*) from ${toolInvocations} where ${toolInvocations.companyId} = ${scope.companyId}
+        and ${calls} and ${toolInvocations.status} in (${listSql(UNSETTLED_INVOCATION_STATUSES)}))
+      + (select count(*) from ${toolActionRequests} join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId}
+        where ${toolActionRequests.companyId} = ${scope.companyId} and ${calls}
+          and ${toolActionRequests.status} in (${listSql(UNSETTLED_ACTION_REQUEST_STATUSES)}))
+      + (select count(*) from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${scope.companyId}
+        and ${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}::text
+        and ${agentWakeupRequests.status} in (${listSql(UNSETTLED_WAKE_STATUSES)})
+        and ${wakeCarriesResultsSql(requestIds)})
+    )::int as count`);
+    return Number(open?.count ?? 0);
+  }
 
   async function countOpenRunsWithoutTools(tx: Db, scope: Scope) {
     if (scope.runIds.length === 0) return 0;
@@ -856,6 +844,18 @@ export function createConnectionContentDeletion(db: Db, deps: {
       const removedResults = await removeSavedResults(scope.companyId, progress.currentRun.id, signal);
       if (removedLog || removedResults) progress.currentRun.changed = true;
     }
+    if (progress.waiting) {
+      return db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as Db;
+        const waitMs = store.waitMs(job, await countOpenWork(tx, scope));
+        if (waitMs === null) {
+          Object.assign(progress, { ...initialContentDeletionProgress(), counts: { ...progress.counts, itemsInProgress: 0, runsInProgress: 0 } });
+        }
+        const saved = await store.save(tx, job, progress, waitMs);
+        if (!saved) throw new ProgressConflict();
+        return { row: saved, waiting: waitMs !== null };
+      });
+    }
     return db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
       const done = progress.phase === "invocations" ? await invocationsStep(tx, scope, progress, deletedAt)
@@ -872,10 +872,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
         progress.pendingRuns = [];
         if (progress.phase === "done" && scope.issueId) progress.counts.runsInProgress += await countOpenRunsWithoutTools(tx, scope);
       }
-      const waitMs = progress.phase === "done" ? store.waitMs(job, progress) : null;
-      if (waitMs !== null) {
-        Object.assign(progress, { ...initialContentDeletionProgress(), counts: { ...progress.counts, itemsInProgress: 0, runsInProgress: 0 } });
-      }
+      const waitMs = progress.phase === "done" ? store.waitMs(job, progress.counts.itemsInProgress + progress.counts.runsInProgress) : null;
+      progress.waiting = waitMs !== null;
       const saved = await store.save(tx, job, progress, waitMs);
       if (!saved) throw new ProgressConflict();
       return { row: saved, waiting: waitMs !== null };
@@ -908,7 +906,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
     let job: Row = loaded;
     try {
       while (!signal.aborted) {
-        if (readProgress(job).phase === "done") return await complete(store, job);
+        const current = readProgress(job);
+        if (current.phase === "done" && !current.waiting) return await complete(store, job);
         const next: { row: Row; waiting: boolean } = await step(store, job, signal);
         job = next.row;
         if (next.waiting || Date.now() - startedAt >= budgetMs) return job;
@@ -934,7 +933,10 @@ export function createConnectionContentDeletion(db: Db, deps: {
     const connectionPending = await db
       .select({ id: toolConnectionContentDeletions.id })
       .from(toolConnectionContentDeletions)
-      .where(eq(toolConnectionContentDeletions.status, "pending"))
+      .where(and(
+        eq(toolConnectionContentDeletions.status, "pending"),
+        or(isNull(toolConnectionContentDeletions.notBefore), lte(toolConnectionContentDeletions.notBefore, new Date())),
+      ))
       .orderBy(asc(toolConnectionContentDeletions.updatedAt))
       .limit(10);
     for (const { id } of connectionPending) {
@@ -957,16 +959,14 @@ export function createConnectionContentDeletion(db: Db, deps: {
 
   async function nextDeadline() {
     const [connectionJob] = await db
-      .select({ id: toolConnectionContentDeletions.id })
+      .select({ at: sql<Date | null>`min(coalesce(${toolConnectionContentDeletions.notBefore}, now()))`.mapWith(toolConnectionContentDeletions.notBefore) })
       .from(toolConnectionContentDeletions)
-      .where(eq(toolConnectionContentDeletions.status, "pending"))
-      .limit(1);
-    if (connectionJob) return Date.now();
+      .where(eq(toolConnectionContentDeletions.status, "pending"));
     const [issueJob] = await db
       .select({ at: sql<Date | null>`min(${issueConnectionContentDeletions.notBefore})`.mapWith(issueConnectionContentDeletions.notBefore) })
       .from(issueConnectionContentDeletions)
       .where(eq(issueConnectionContentDeletions.status, "pending"));
-    const due = [issueJob?.at?.getTime() ?? null, await storedObjects.nextDeadline()].flatMap((at) => at === null ? [] : [at]);
+    const due = [connectionJob?.at?.getTime() ?? null, issueJob?.at?.getTime() ?? null, await storedObjects.nextDeadline()].flatMap((at) => at === null ? [] : [at]);
     return due.length > 0 ? Math.max(Date.now(), Math.min(...due)) : null;
   }
 

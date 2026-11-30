@@ -191,6 +191,7 @@ export interface ToolConnection {
   healthStatus: ToolConnectionHealthStatus;
   /** Managed GitHub grant state; transient health failures do not require sign-in. */
   requiresReauthorization?: boolean;
+  firstSignInPending?: boolean;
   healthMessage?: string | null;
   healthCheckedAt: Date | null;
   lastHealthAt?: Date | string | null;
@@ -255,6 +256,7 @@ export interface ConnectionGrant {
       repositorySelection: "all" | "selected" | "mixed" | "none";
       installationIds: string[];
       installationOwnerLogins: string[];
+      suspendedInstallationOwnerLogins?: string[];
       /** Repository metadata visible to this credential; refreshed from GitHub. */
       repositories?: Array<{
         id: string;
@@ -430,6 +432,13 @@ export interface ToolConnectionRemovalSummary {
     manageUrl: string;
   } | null;
   providerAccess?: ManagedGoogleAccessRemoval | null;
+  signInRemoval?: AiSignInRemoval | null;
+}
+
+export interface AiSignInRemoval {
+  provider: "google";
+  savedSignIn: "deleted" | "kept_shared" | "not_deleted";
+  providerSignIn: "still_valid";
 }
 
 export type ManagedGoogleRevocationOutcome =
@@ -447,12 +456,13 @@ export type ManagedGoogleRevocationOutcome =
 
 export interface ManagedGoogleAccessRemoval {
   provider: "google";
-  result: "ended" | "ended_unconfirmed" | "other_connections_remain" | "not_ended";
+  result: "ended" | "ended_unconfirmed" | "other_connections_remain" | "retrying" | "not_ended";
   outcomes: ManagedGoogleRevocationOutcome[];
 }
 
 export type ConnectionGrantRevocationResult = ConnectionGrant & {
   providerAccess?: ManagedGoogleAccessRemoval | null;
+  signInRemoval?: AiSignInRemoval | null;
 };
 
 export interface ToolConnectionRemovalResult {
@@ -480,9 +490,18 @@ export interface ToolConnectionContentDeletionCounts {
 
 export type ToolConnectionContentDeletionStatus = "pending" | "completed";
 
+export type ToolConnectionContentDeletionReason =
+  | "requested"
+  | "connection_removed"
+  | "access_revoked"
+  | "provider_access_ended"
+  | "member_removed"
+  | "instance_removed";
+
 export interface ToolConnectionContentDeletion {
   id: string;
   status: ToolConnectionContentDeletionStatus;
+  reason: ToolConnectionContentDeletionReason;
   requestedAt: string;
   completedAt: string | null;
   retrying: boolean;
@@ -1284,6 +1303,8 @@ export interface ConnectToolAppAuthChallenge {
   resource?: string | null;
   registrationSource?: ToolOAuthClientRegistrationSource | null;
   manualClientRequired?: boolean;
+  /** Plain-language reason shown with the client fields, when Paperclip has one. */
+  manualClientReason?: string | null;
 }
 
 /** Public half of a key Paperclip holds for machine sign-in. Safe to show and share. */
@@ -1574,6 +1595,7 @@ export type ToolAccessReasonCode =
   | "deny_policy_block"
   | "deny_run_context_mismatch"
   | "deny_missing_agent"
+  | "github_repo_outside_app_installations"
   | "rate_limited";
 
 export interface ToolAccessSelector {
@@ -1735,6 +1757,7 @@ export interface ToolAccessDecisionInput {
     clientSubjectId?: string | null;
     clientName?: string | null;
     externalClient?: boolean | null;
+    sessionOpenedByUserId?: string | null;
   } | null;
   request: {
     applicationId?: string | null;
