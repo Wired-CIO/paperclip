@@ -641,6 +641,10 @@ describeEmbeddedPostgres("removing a Paperclip-managed Google connection", () =>
     });
     const actor = { actorType: "user" as const, actorId: fixture.userId };
     await fixture.service.refreshCatalog(fixture.connectionId, actor, { enableAllByDefault: true });
+    // WiredCIO: a callback that names no agent installs the connection for
+    // nobody (0e1a75ac1); company-wide reach is the wizard's explicit Access
+    // step, which this stands in for.
+    await fixture.service.putConnectionInstalls(fixture.connectionId, { installs: [{ targetType: "company", targetId: fixture.company.id }] }, actor);
     const [agent] = await db.insert(agents).values({
       companyId: fixture.company.id, name: "Mail agent", role: "engineer", status: "active", adapterType: "process", adapterConfig: {}, runtimeConfig: {},
     }).returning();
