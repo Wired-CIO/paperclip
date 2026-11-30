@@ -18,4 +18,4 @@ jobs:
     # copy (paperclipai/paperclip@master) moves ahead of the deploy branch and runs
     # steps whose scripts it does not have yet, so it fails every PR regardless of
     # its code. The ruleset on wiredcio/deploy requires review, like upstream master.
-    uses: WiredCIO/paperclip/.github/workflows/pr-trusted.yml@wiredcio/deploy
+    uses: Wired-CIO/paperclip/.github/workflows/pr-trusted.yml@wiredcio/deploy

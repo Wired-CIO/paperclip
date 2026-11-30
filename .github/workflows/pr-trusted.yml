@@ -26,7 +26,7 @@ concurrency:
 jobs:
   gate:
     # WiredCIO deploy: this branch's own routing; upstream's plans from its live master.
-    uses: WiredCIO/paperclip/.github/workflows/wiredcio-ci-routing.yml@wiredcio/deploy
+    uses: Wired-CIO/paperclip/.github/workflows/wiredcio-ci-routing.yml@wiredcio/deploy
 
   test_selection:
     name: Select Vitest files
