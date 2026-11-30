@@ -12,7 +12,7 @@ import {
 } from "../services/cloud-trial-inference.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
-import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertCompanyAccess, getActorInfo, issueListProjectVisibility } from "./authz.js";
 
 /**
  * Internal OpenRouter reverse proxy mounted at `/api/internal/cloud-inference`.
@@ -53,6 +53,7 @@ export function cloudInferenceRoutes(
       await controller.getCompanyStatus(db, companyId, {
         refreshUsage,
         actor: req.actor,
+        projectVisibility: await issueListProjectVisibility(req, db, companyId, { includeCloudTenant: true }),
       }),
     );
   });

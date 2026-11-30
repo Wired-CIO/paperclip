@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import {
   agents,
   heartbeatRuns,
+  issues,
   toolConnections,
   type Db,
 } from "@paperclipai/db";
@@ -18,6 +19,11 @@ import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import {
+  agentVisibilityPredicate,
+  projectColumnPredicate,
+  type ProjectVisibilityResolution,
+} from "./project-visibility.js";
 import type { CloudTrialKeyStore } from "./cloud-trial-key-store.js";
 
 const EXHAUSTION_ERROR_CODES = new Set([
@@ -146,6 +152,65 @@ export async function findLatestExhaustedTrialRun(
 }
 
 export async function getCompanyCloudTrialStatus(
+  db: Db,
+  companyId: string,
+  keyStore: CloudTrialKeyStore,
+  options: {
+    refreshUsage?: boolean;
+    actor?: AuthorizationActor;
+    projectVisibility?: ProjectVisibilityResolution;
+  } = {},
+): Promise<CloudTrialInferenceStatus> {
+  const { projectVisibility, ...statusOptions } = options;
+  const status = await computeCompanyCloudTrialStatus(db, companyId, keyStore, statusOptions);
+  if (!projectVisibility || projectVisibility.kind === "unrestricted") return status;
+
+  // Aggregate state is computed over every trial agent; only what is *returned* is narrowed to
+  // the agents and the run's task the caller can see under project visibility.
+  const candidateIds = [...new Set([...status.trialAgentIds, ...(status.blockedRun ? [status.blockedRun.agentId] : [])])];
+  const visibleAgents = candidateIds.length
+    ? await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.companyId, companyId),
+            inArray(agents.id, candidateIds),
+            agentVisibilityPredicate(db, projectVisibility, companyId, agents.id),
+          ),
+        )
+    : [];
+  const visibleAgentIds = new Set(visibleAgents.map((a) => a.id));
+
+  let blockedRun = status.blockedRun;
+  if (blockedRun) {
+    let visible = visibleAgentIds.has(blockedRun.agentId);
+    if (visible && blockedRun.issueId) {
+      const [issue] = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            eq(issues.id, blockedRun.issueId),
+            projectColumnPredicate(projectVisibility, issues.projectId),
+          ),
+        )
+        .limit(1);
+      visible = Boolean(issue);
+    }
+    if (!visible) blockedRun = null;
+  }
+
+  return {
+    ...status,
+    trialAgentIds: status.trialAgentIds.filter((id) => visibleAgentIds.has(id)),
+    trialAgents: status.trialAgents.filter((a) => visibleAgentIds.has(a.id)),
+    blockedRun,
+  };
+}
+
+async function computeCompanyCloudTrialStatus(
   db: Db,
   companyId: string,
   keyStore: CloudTrialKeyStore,

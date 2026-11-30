@@ -1,6 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import type { MigrateCloudTrialAgentsInput } from "@paperclipai/shared";
 import type { AuthorizationActor } from "./authorization.js";
+import type { ProjectVisibilityResolution } from "./project-visibility.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
 import {
   CloudTrialExhaustedError,
@@ -43,7 +44,11 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
     getCompanyStatus: (
       db: Db,
       companyId: string,
-      options: { refreshUsage?: boolean; actor?: AuthorizationActor } = {},
+      options: {
+        refreshUsage?: boolean;
+        actor?: AuthorizationActor;
+        projectVisibility?: ProjectVisibilityResolution;
+      } = {},
     ) => getCompanyCloudTrialStatus(db, companyId, keyStore, options),
     migrateTrialAgents: (
       db: Db,
