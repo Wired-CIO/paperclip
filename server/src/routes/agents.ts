@@ -291,6 +291,7 @@ import { assertEnvironmentSelectionForCompany } from "./environment-selection.js
 import { recoveryService } from "../services/recovery/service.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
+import { redactHiddenAncestry } from "../lib/redact-hidden-ancestry.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
 import { logger } from "../middleware/logger.js";
 import {
@@ -1352,17 +1353,24 @@ export function agentRoutes(
     };
   }
 
+  // Agents the actor cannot see; null (and no query) unless enforce mode restricts a board user.
+  async function hiddenAgentIdsFor(req: Request, companyId: string) {
+    const projectVisibility = await agentListProjectVisibility(req, db, companyId);
+    if (!projectVisibility || projectVisibility.kind === "unrestricted") return null;
+    return svc.hiddenAgentIds(companyId, projectVisibility);
+  }
+
   async function buildAgentDetail(
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
-    options?: { restricted?: boolean },
+    options?: { restricted?: boolean; hidden?: ReadonlySet<string> | null },
   ) {
     const [chainOfCommand, accessState] = await Promise.all([
-      svc.getChainOfCommand(agent.id),
+      svc.getChainOfCommand(agent.id, { hidden: options?.hidden }),
       buildAgentAccessState(agent),
     ]);
 
     const baseAgent = redactAgentRowForResponse(
-      options?.restricted ? redactForRestrictedAgentView(agent) : agent,
+      redactHiddenAncestry(options?.restricted ? redactForRestrictedAgentView(agent) : agent, options?.hidden),
     );
 
     return {
@@ -1713,8 +1721,23 @@ export function agentRoutes(
     return null;
   }
 
-  async function getAccessibleAgent(req: Request, res: Response, id: string) {
+  async function getVisibleAgent(req: Request, res: Response, id: string) {
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    if (!agent) return null;
+    // Before any permission check: a project-hidden agent must answer 404, never 403.
+    if (
+      req.actor.type === "board" &&
+      projectAccessMode() !== "off" &&
+      isProjectVisibilityDenial(await decideAgentRead(req, agent))
+    ) {
+      res.status(404).json({ error: "Agent not found" });
+      return null;
+    }
+    return agent;
+  }
+
+  async function getAccessibleAgent(req: Request, res: Response, id: string) {
+    const agent = await getVisibleAgent(req, res, id);
     if (!agent) return null;
     if (req.actor.type === "board") {
       await assertBoardCanManageAgentsForCompany(req, agent.companyId);
@@ -1854,7 +1877,7 @@ export function agentRoutes(
   }
 
   router.post("/agents/:id/qualify-runner", validate(qualifyAgentRunnerSchema), async (req, res) => {
-    const agent = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    const agent = await getVisibleAgent(req, res, req.params.id as string);
     if (!agent) return;
     await assertCanUpdateAgent(req, agent);
     const result = await qualifyAgentRunner(db, agent, req.body.expectedEnvironmentId, options.pluginWorkerManager);
@@ -1878,10 +1901,10 @@ export function agentRoutes(
     }
     assertCompanyAccess(req, targetAgent.companyId);
     if (req.actor.type === "board") {
-      await assertCanReadConfigurations(req, targetAgent.companyId);
       if (projectAccessMode() !== "off" && isProjectVisibilityDenial(await decideAgentRead(req, targetAgent))) {
         throw notFound("Agent not found");
       }
+      await assertCanReadConfigurations(req, targetAgent.companyId);
       return;
     }
     if (!req.actor.agentId) throw forbidden("Agent authentication required");
@@ -3339,7 +3362,7 @@ export function agentRoutes(
       const inputAdapterConfig = aiBinding ? { ...req.body.adapterConfig, env: stripAiAuthBindings(req.body.adapterConfig?.env) } : (req.body?.adapterConfig ?? {}) as Record<string, unknown>;
       const savedAgentId = typeof req.body.agentId === "string" ? req.body.agentId : null;
       const savedAgent = savedAgentId
-        ? await getAccessibleResource(req, res, svc.getById(savedAgentId), "Agent not found")
+        ? await getVisibleAgent(req, res, savedAgentId)
         : null;
       if (savedAgentId) {
         if (!savedAgent) return;
@@ -3941,7 +3964,7 @@ export function agentRoutes(
     validate(agentSkillSyncSchema),
     async (req, res) => {
       const id = req.params.id as string;
-      const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+      const agent = await getVisibleAgent(req, res, id);
       if (!agent) return;
       await assertCanUpdateAgent(req, agent);
 
@@ -4301,11 +4324,12 @@ export function agentRoutes(
     const canReadSensitiveDetail = isSelf
       ? true
       : await actorCanReadConfigurationsForCompany(req, agent.companyId, agent.id);
+    const hidden = await hiddenAgentIdsFor(req, agent.companyId);
     if (!canReadSensitiveDetail) {
-      res.json(await buildAgentDetail(agent, { restricted: true }));
+      res.json(await buildAgentDetail(agent, { restricted: true, hidden }));
       return;
     }
-    res.json(await buildAgentDetail(agent));
+    res.json(await buildAgentDetail(agent, { hidden }));
   });
 
   router.get("/agents/:id/configuration", async (req, res) => {
@@ -4316,7 +4340,7 @@ export function agentRoutes(
       return;
     }
     await assertCanReadAgent(req, agent);
-    res.json(redactAgentConfiguration(agent));
+    res.json(redactHiddenAncestry(redactAgentConfiguration(agent)!, await hiddenAgentIdsFor(req, agent.companyId)));
   });
 
   router.get("/agents/:id/config-revisions", async (req, res) => {
@@ -4351,7 +4375,7 @@ export function agentRoutes(
   router.post("/agents/:id/config-revisions/:revisionId/rollback", async (req, res) => {
     const id = req.params.id as string;
     const revisionId = req.params.revisionId as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
     await assertCanUpdateAgent(req, existing);
 
@@ -4438,7 +4462,7 @@ export function agentRoutes(
   router.get("/agents/:id/runtime-state", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const agent = await getVisibleAgent(req, res, id);
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
@@ -4449,7 +4473,7 @@ export function agentRoutes(
   router.get("/agents/:id/task-sessions", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const agent = await getVisibleAgent(req, res, id);
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
@@ -4465,7 +4489,7 @@ export function agentRoutes(
   router.post("/agents/:id/runtime-state/reset-session", validate(resetAgentSessionSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const agent = await getVisibleAgent(req, res, id);
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
@@ -5079,7 +5103,7 @@ export function agentRoutes(
 
   router.patch("/agents/:id/permissions", validate(updateAgentPermissionsSchema), async (req, res) => {
     const id = req.params.id as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
 
     if (req.actor.type === "agent") {
@@ -5155,7 +5179,7 @@ export function agentRoutes(
       },
     });
 
-    res.json(await buildAgentDetail(agent));
+    res.json(await buildAgentDetail(agent, { hidden: await hiddenAgentIdsFor(req, agent.companyId) }));
   });
 
   router.patch("/agents/:id/instructions-path", validate(updateAgentInstructionsPathSchema), async (req, res) => {
@@ -5164,7 +5188,7 @@ export function agentRoutes(
     }
 
     const id = req.params.id as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
 
     await assertCanManageInstructionsPath(req, existing);
@@ -5242,7 +5266,7 @@ export function agentRoutes(
 
   router.get("/agents/:id/instructions-bundle", async (req, res) => {
     const id = req.params.id as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
     assertExternalInstructionsAdmin(req, existing);
     if (agentInstructionsBundleMode(existing) === "external") {
@@ -5267,7 +5291,7 @@ export function agentRoutes(
 
   router.patch("/agents/:id/instructions-bundle", validate(updateAgentInstructionsBundleSchema), async (req, res) => {
     const id = req.params.id as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
     await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
@@ -5315,7 +5339,7 @@ export function agentRoutes(
 
   router.get("/agents/:id/instructions-bundle/file", async (req, res) => {
     const id = req.params.id as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
     assertExternalInstructionsAdmin(req, existing);
     if (agentInstructionsBundleMode(existing) === "external") {
@@ -5351,7 +5375,7 @@ export function agentRoutes(
       throw unprocessable("Migrate legacy prompt instructions to a managed instruction file in Paperclip before editing through an assistant", { code: "MCP_LEGACY_INSTRUCTIONS_UNVERSIONED" });
     }
     const id = req.params.id as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
     const entryFile = deriveBundleState(existing).entryFile;
     if (instructionPath(req.body.path) === entryFile) {
@@ -5433,14 +5457,14 @@ export function agentRoutes(
   });
 
   router.get("/agents/:id/instructions-bundle/candidates", async (req, res) => {
-    const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    const existing = await getVisibleAgent(req, res, req.params.id as string);
     if (!existing) return;
     assertExternalInstructionsAdmin(req, existing);
     res.json(await instructionWorkingCopies.list(existing.companyId, existing.id, req.actor));
   });
 
   router.post("/agents/:id/instructions-bundle/candidates/:runId/resolve", validate(resolveAgentInstructionCandidateSchema), async (req, res) => {
-    const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    const existing = await getVisibleAgent(req, res, req.params.id as string);
     if (!existing) return;
     assertExternalInstructionsAdmin(req, existing);
     const runId = req.params.runId as string;
@@ -5451,7 +5475,7 @@ export function agentRoutes(
   });
 
   router.get("/agents/:id/instructions-bundle/history", async (req, res) => {
-    const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    const existing = await getVisibleAgent(req, res, req.params.id as string);
     if (!existing) return;
     assertExternalInstructionsAdmin(req, existing);
     const entryFile = typeof req.query.path === "string" ? req.query.path : deriveBundleState(existing).entryFile;
@@ -5460,7 +5484,7 @@ export function agentRoutes(
     res.json(await instructionRevisions.history({ companyId: existing.companyId, agentId: existing.id, entryFile, cursor }, req.actor));
   });
   router.get("/agents/:id/instructions-bundle/revision/:revisionId", async (req, res) => {
-    const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    const existing = await getVisibleAgent(req, res, req.params.id as string);
     if (!existing) return;
     assertExternalInstructionsAdmin(req, existing);
     const revisionId = req.params.revisionId as string;
@@ -5469,7 +5493,7 @@ export function agentRoutes(
     res.json(await instructionRevisions.readRevision({ companyId: existing.companyId, agentId: existing.id, entryFile, revisionId }, req.actor));
   });
   router.get("/agents/:id/instructions-bundle/diff", async (req, res) => {
-    const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    const existing = await getVisibleAgent(req, res, req.params.id as string);
     if (!existing) return;
     assertExternalInstructionsAdmin(req, existing);
     const fromRevisionId = typeof req.query.from === "string" ? req.query.from : "";
@@ -5479,7 +5503,7 @@ export function agentRoutes(
     res.json(await instructionRevisions.diff({ companyId: existing.companyId, agentId: existing.id, entryFile, fromRevisionId, toRevisionId }, req.actor));
   });
   router.post("/agents/:id/instructions-bundle/restore", validate(restoreAgentInstructionSchema), async (req, res) => {
-    const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    const existing = await getVisibleAgent(req, res, req.params.id as string);
     if (!existing) return;
     assertExternalInstructionsAdmin(req, existing);
     const receipt = await instructionRevisions.restore({ companyId: existing.companyId, agentId: existing.id,
@@ -5494,7 +5518,7 @@ export function agentRoutes(
 
   router.delete("/agents/:id/instructions-bundle/file", async (req, res) => {
     const id = req.params.id as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
     await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
@@ -5533,7 +5557,7 @@ export function agentRoutes(
 
   router.post("/agents/:id/connection-intents/:interactionId/adopt", validate(completeConnectionIntentSchema), async (req, res) => {
     assertBoard(req);
-    const agent = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    const agent = await getVisibleAgent(req, res, req.params.id as string);
     if (!agent) return;
     await assertCanUpdateAgent(req, agent);
     const userId = responsibleUserForAiRequest(req);
@@ -5566,7 +5590,7 @@ export function agentRoutes(
 
   router.patch("/agents/:id", validate(updateAgentSchema), async (req, res) => {
     const id = req.params.id as string;
-    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const existing = await getVisibleAgent(req, res, id);
     if (!existing) return;
     // A budget change is the board-only budget control (PATCH /agents/:id/budgets),
     // so PATCH is never a way around it.
@@ -6247,7 +6271,7 @@ export function agentRoutes(
     opts: WakeupRouteOpts,
   ): Promise<void> => {
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const agent = await getVisibleAgent(req, res, id);
     if (!agent) return;
 
     if (req.actor.type === "agent") {
@@ -6524,7 +6548,7 @@ export function agentRoutes(
       throw badRequest("Use the wakeup endpoint to retry an exact failed run.");
     }
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const agent = await getVisibleAgent(req, res, id);
     if (!agent) return;
 
     if (req.actor.type === "agent") {
@@ -6633,7 +6657,7 @@ export function agentRoutes(
   router.post("/agents/:id/claude-login", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const agent = await getVisibleAgent(req, res, id);
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
     if (agent.adapterType !== "claude_local") {

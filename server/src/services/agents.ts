@@ -18,6 +18,7 @@ import {
   configPatchFromSnapshot,
 } from "../lib/agent-records.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import { redactHiddenAncestry, truncateChainAtHidden } from "../lib/redact-hidden-ancestry.js";
 import { agentVisibilityPredicate, type ProjectVisibilityResolution } from "./project-visibility.js";
 
 export { hasAgentShortnameCollision, deduplicateAgentName } from "../lib/agent-records.js";
@@ -52,8 +53,10 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       const rows = allCompanyRows.filter((row) =>
         (options?.includeTerminated || row.status !== "terminated") && !hidden?.has(row.id));
       const hydrated = await hydrateAgentSpend(rows);
-      return normalizeAgentRows(hydrated, allCompanyRows);
+      return normalizeAgentRows(hydrated, allCompanyRows).map((row) => redactHiddenAncestry(row, hidden));
     },
+
+    hiddenAgentIds,
 
     getById,
 
@@ -250,7 +253,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       return build(null);
     },
 
-    getChainOfCommand: async (agentId: string) => {
+    getChainOfCommand: async (agentId: string, options?: { hidden?: ReadonlySet<string> | null }) => {
       const chain: { id: string; name: string; role: string; title: string | null }[] = [];
       const visited = new Set<string>([agentId]);
       const start = await getById(agentId);
@@ -262,7 +265,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         chain.push({ id: mgr.id, name: mgr.name, role: mgr.role, title: mgr.title ?? null });
         currentId = mgr.reportsTo ?? null;
       }
-      return chain;
+      return truncateChainAtHidden(chain, options?.hidden);
     },
 
     runningForAgent: (agentId: string) =>
