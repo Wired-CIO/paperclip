@@ -675,6 +675,7 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
       `/api/Companies/${fixture.companyId}/Agents/${hiddenId}/dot-binding`,
       `/api/companies/${fixture.companyId}/agents/%${hiddenId.charCodeAt(0).toString(16)}${hiddenId.slice(1)}/dot-binding`,
       `/api/companies/${fixture.companyId}/agents/${hiddenId.toUpperCase()}/dot-binding`,
+      `/api/companies/${fixture.companyId}/agents/%20${hiddenId}/dot-binding`,
     ]) {
       const res = await client.get(variant);
       expect(res.status, `${variant}: ${res.text}`).toBe(404);

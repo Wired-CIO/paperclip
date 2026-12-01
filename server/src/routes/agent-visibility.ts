@@ -24,7 +24,7 @@ export async function hiddenAgentIdsForActor(req: Request, db: Db, companyId: st
   return agentService(db).hiddenAgentIds(companyId, projectVisibility);
 }
 
-const AGENT_SCOPED_PATH = /^(?:\/companies\/[^/]+)?\/agents\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\/|$)/i;
+const AGENT_SCOPED_PATH = /^(?:\/companies\/[^/]+)?\/agents\/\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*(?:\/|$)/i;
 
 function decodedPath(path: string) {
   try {
