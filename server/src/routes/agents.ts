@@ -1360,6 +1360,14 @@ export function agentRoutes(
     return svc.hiddenAgentIds(companyId, projectVisibility);
   }
 
+  async function viewerAgent<T extends { companyId: string } | null>(req: Request, agent: T): Promise<T> {
+    return agent ? redactHiddenAncestry(agent, await hiddenAgentIdsFor(req, agent.companyId)) : agent;
+  }
+
+  async function repairGuidanceFor(req: Request, agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
+    return (await viewerAgent(req, agent)).orgChainHealth?.repairGuidance ?? null;
+  }
+
   async function buildAgentDetail(
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     options?: { restricted?: boolean; hidden?: ReadonlySet<string> | null },
@@ -4456,7 +4464,7 @@ export function agentRoutes(
       details: { revisionId },
     });
 
-    res.json(redactAgentRowForResponse(updated));
+    res.json(redactAgentRowForResponse(await viewerAgent(req, updated)));
   });
 
   router.get("/agents/:id/runtime-state", async (req, res) => {
@@ -5634,7 +5642,7 @@ export function agentRoutes(
     if (requestedStatus === "idle") {
       await assertCanResumeAgent(req, existing);
       if (existing.orgChainHealth?.status === "invalid_org_chain") {
-        throw conflict(existing.orgChainHealth.repairGuidance ?? "Repair this agent's reporting chain before resuming it");
+        throw conflict((await repairGuidanceFor(req, existing)) ?? "Repair this agent's reporting chain before resuming it");
       }
     }
     const replaceAdapterConfig = patchData.replaceAdapterConfig === true;
@@ -5950,7 +5958,8 @@ export function agentRoutes(
       details: summarizeAgentUpdateDetails(patchData),
     });
 
-    res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
+    const shownAgent = await viewerAgent(req, agent);
+    res.json({ ...redactAgentRowForResponse(shownAgent), ...redactAgentConfiguration(shownAgent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
 
   router.post("/agents/:id/lifecycle/retry", async (req, res) => {
@@ -5965,7 +5974,7 @@ export function agentRoutes(
     await logActivity(db, { companyId: agent.companyId, actorType: actor.actorType, actorId: actor.actorId,
       agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
       action: "agent.lifecycle_retried", entityType: "agent", entityId: agent.id });
-    res.json(redactAgentRowForResponse(agent));
+    res.json(redactAgentRowForResponse(await viewerAgent(req, agent)));
   });
 
   router.post("/agents/:id/pause", async (req, res) => {
@@ -5991,7 +6000,7 @@ export function agentRoutes(
       entityId: agent.id,
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json(redactAgentRowForResponse(await viewerAgent(req, agent)));
   });
 
   router.post("/agents/:id/resume", async (req, res) => {
@@ -6003,7 +6012,7 @@ export function agentRoutes(
     await assertCanResumeAgent(req, existing);
     if (existing.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
-        error: existing.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before resuming it",
+        error: (await repairGuidanceFor(req, existing)) ?? "Repair this agent's reporting chain before resuming it",
       });
       return;
     }
@@ -6026,7 +6035,7 @@ export function agentRoutes(
       entityId: agent.id,
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json(redactAgentRowForResponse(await viewerAgent(req, agent)));
   });
 
   router.post("/agents/:id/clear-error", async (req, res) => {
@@ -6038,7 +6047,7 @@ export function agentRoutes(
     }
     if (existing.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
-        error: existing.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before clearing its error",
+        error: (await repairGuidanceFor(req, existing)) ?? "Repair this agent's reporting chain before clearing its error",
       });
       return;
     }
@@ -6058,7 +6067,7 @@ export function agentRoutes(
       entityId: agent.id,
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json(redactAgentRowForResponse(await viewerAgent(req, agent)));
   });
 
   router.post("/agents/:id/approve", async (req, res) => {
@@ -6094,7 +6103,7 @@ export function agentRoutes(
       details: { source: "agent_detail", approvalId: decision.approval?.id ?? null },
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json(redactAgentRowForResponse(await viewerAgent(req, agent)));
   });
 
   router.post("/agents/:id/terminate", async (req, res) => {
@@ -6150,7 +6159,7 @@ export function agentRoutes(
       },
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json(redactAgentRowForResponse(await viewerAgent(req, agent)));
   });
 
   router.delete("/agents/:id", async (req, res) => {
@@ -6287,7 +6296,7 @@ export function agentRoutes(
     }
     if (agent.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
-        error: agent.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before starting runs",
+        error: (await repairGuidanceFor(req, agent)) ?? "Repair this agent's reporting chain before starting runs",
       });
       return;
     }
@@ -6565,7 +6574,7 @@ export function agentRoutes(
     }
     if (agent.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
-        error: agent.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before starting runs",
+        error: (await repairGuidanceFor(req, agent)) ?? "Repair this agent's reporting chain before starting runs",
       });
       return;
     }

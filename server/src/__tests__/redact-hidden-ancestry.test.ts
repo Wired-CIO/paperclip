@@ -53,6 +53,16 @@ describe("redactHiddenAncestry", () => {
     expect(JSON.stringify(out)).not.toContain("mid");
   });
 
+  it("drops visible invalid ancestors that sit above a hidden one", () => {
+    const terminated = agent("boss", null, "terminated");
+    const out = redactHiddenAncestry(row(leaf, [terminated, mid, leaf]), new Set(["mid"]));
+    expect(out.orgChainHealth.status).toBe("invalid_org_chain");
+    expect(out.orgChainHealth.firstInvalidAncestor).toBeNull();
+    expect(out.orgChainHealth.invalidAncestors).toEqual([]);
+    expect(JSON.stringify(out)).not.toContain("boss");
+    expect(JSON.stringify(out)).not.toContain("mid");
+  });
+
   it("leaves a visible chain with a visible invalid ancestor alone", () => {
     const terminated = agent("boss", null, "terminated");
     const value = row(leaf, [terminated, mid, leaf]);

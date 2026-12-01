@@ -19,6 +19,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
+import { costRoutes } from "../routes/costs.js";
 import { renderOrgChartPng } from "../routes/org-chart-svg.js";
 import { agentService } from "../services/agents.js";
 import { UNRESTRICTED_PROJECT_VISIBILITY } from "../services/project-visibility.js";
@@ -76,6 +77,7 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
       next();
     });
     instance.use("/api", agentRoutes(db));
+    instance.use("/api", costRoutes(db));
     instance.use(errorHandler);
     return instance;
   }
@@ -599,6 +601,54 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
     expect((await request(app(fixture.owner)).get(`/api/agents/${fixture.deliveryChild.id}`)).body.reportsTo).toBe(
       fixture.deliveryBound.id,
     );
+  });
+
+  it("404s a hidden agent on budgets and project-access like a random id, and redacts the budgets response", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    const client = request(app(fixture.salesManager));
+    const calls = [
+      ["patch", (id: string) => `/api/agents/${id}/budgets`, { budgetMonthlyCents: 500 }],
+      ["get", (id: string) => `/api/agents/${id}/project-access`, undefined],
+      ["post", (id: string) => `/api/agents/${id}/project-access`, { projectIds: [randomUUID()] }],
+    ] as const;
+    for (const [method, path, body] of calls) {
+      const random = await client[method](path(randomUUID())).send(body);
+      expect(random.status, path("x")).toBe(404);
+      for (const hidden of [fixture.deliveryBound, fixture.deliveryLead]) {
+        const res = await client[method](path(hidden.id)).send(body);
+        expect(res.status, `${method} ${path(hidden.name)}: ${res.text}`).toBe(404);
+        expect(res.body, path(hidden.name)).toEqual(random.body);
+      }
+    }
+    const [unchanged] = await db.select().from(agents).where(eq(agents.id, fixture.deliveryBound.id));
+    expect(unchanged!.budgetMonthlyCents).toBe(0);
+
+    const child = await client.patch(`/api/agents/${fixture.deliveryChild.id}/budgets`).send({ budgetMonthlyCents: 500 });
+    expect(child.status, child.text).toBe(200);
+    expect(JSON.stringify(child.body)).not.toContain(fixture.deliveryBound.id);
+    expect(child.body.reportsTo).toBeNull();
+  });
+
+  it("does not name a hidden terminated manager in mutation responses or 409 guidance", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, fixture.deliveryBound.id));
+    const client = request(app(fixture.salesManager));
+    const seen: Array<[number, string]> = [];
+    for (const path of ["wakeup", "heartbeat/invoke", "resume", "clear-error"]) {
+      const res = await client.post(`/api/agents/${fixture.deliveryChild.id}/${path}`).send({});
+      seen.push([res.status, path]);
+      expect(res.text, `${path}: ${res.text}`).not.toContain("DeliveryBound");
+      expect(res.text, path).not.toContain(fixture.deliveryBound.id);
+    }
+    expect(seen.some(([status]) => status === 409), JSON.stringify(seen)).toBe(true);
+    const pause = await client.post(`/api/agents/${fixture.salesBound.id}/pause`).send({});
+    expect(pause.status, pause.text).toBe(200);
+    const detail = await client.get(`/api/agents/${fixture.deliveryGrandchild.id}`);
+    expect(JSON.stringify(detail.body)).not.toContain("DeliveryBound");
+    expect(detail.body.orgChainHealth.status).toBe("invalid_org_chain");
+    expect(detail.body.orgChainHealth.repairGuidance).not.toContain("DeliveryBound");
   });
 
   it("leaves reportsTo, chainOfCommand and sub-resources untouched in off and shadow modes", async () => {

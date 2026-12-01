@@ -10,6 +10,8 @@ import { costDataQualityReport } from "../services/cost-data-quality.js";
 import { billingReconciliationService } from "../services/billing-reconciliation.js";
 import { adjustCostSchema, importBillingInvoiceSchema, repairAccountingSchema, retryAccountingSchema } from "@paperclipai/shared";
 import { Router } from "express";
+import { redactHiddenAncestry } from "../lib/redact-hidden-ancestry.js";
+import { hiddenAgentIdsForActor, isAgentHiddenFromActor } from "./agent-visibility.js";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
@@ -419,6 +421,10 @@ export function costRoutes(
     const agentId = req.params.agentId as string;
     const agent = await getAccessibleResource(req, res, agents.getById(agentId), "Agent not found");
     if (!agent) return;
+    if (await isAgentHiddenFromActor(req, db, agent)) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
 
     assertBoard(req);
 
@@ -434,7 +440,7 @@ export function costRoutes(
       req.actor.type === "board" ? req.actor.userId ?? "board" : null,
     );
 
-    res.json(await agents.getById(agentId));
+    res.json(redactHiddenAncestry(await agents.getById(agentId), await hiddenAgentIdsForActor(req, db, agent.companyId)));
   });
 
   const integrity = accountingIntegrityService(db, budgetHooks);

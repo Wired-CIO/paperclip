@@ -32,28 +32,27 @@ export function truncateChainAtHidden<T extends { id: string }>(
 
 function redactOrgChainHealth(health: AgentOrgChainHealth, hidden: ReadonlySet<string>): AgentOrgChainHealth {
   const cut = health.fullChain.findIndex((entry) => entry.relation === "ancestor" && hidden.has(entry.id));
-  const names = (ancestor: AgentInvalidOrgChainAncestor) => hidden.has(ancestor.id);
-  const touched =
-    cut !== -1 ||
-    health.fullChain.some((entry) => entry.reportsTo && hidden.has(entry.reportsTo)) ||
-    Boolean(health.firstInvalidAncestor && names(health.firstInvalidAncestor)) ||
-    health.invalidAncestors.some(names) ||
-    Boolean(health.pausedAncestors?.some(names));
-  if (!touched) return health;
+  if (cut === -1 && !health.fullChain.some((entry) => entry.reportsTo && hidden.has(entry.reportsTo))) return health;
 
+  // Everything at or above the first hidden ancestor goes: a visible manager above it would imply the hidden link.
   const fullChain = (cut === -1 ? health.fullChain : health.fullChain.slice(0, cut)).map((entry) =>
     entry.reportsTo && hidden.has(entry.reportsTo) ? { ...entry, reportsTo: null } : entry,
   );
-  const firstInvalidHidden = Boolean(health.firstInvalidAncestor && names(health.firstInvalidAncestor));
-  const pausedHidden = Boolean(health.pausedAncestors?.[0] && names(health.pausedAncestors[0]));
+  const kept = new Set(fullChain.map((entry) => entry.id));
+  const keep = (ancestor: AgentInvalidOrgChainAncestor) => kept.has(ancestor.id);
+  const invalidAncestors = health.invalidAncestors.filter(keep);
   const redacted: AgentOrgChainHealth = {
     ...health,
     fullChain,
-    firstInvalidAncestor: firstInvalidHidden ? null : health.firstInvalidAncestor,
-    invalidAncestors: health.invalidAncestors.filter((ancestor) => !names(ancestor)),
-    repairGuidance: firstInvalidHidden ? HIDDEN_ANCESTRY_GUIDANCE : health.repairGuidance,
+    firstInvalidAncestor: invalidAncestors[0] ?? null,
+    invalidAncestors,
   };
-  if (health.pausedAncestors) redacted.pausedAncestors = health.pausedAncestors.filter((ancestor) => !names(ancestor));
-  if (pausedHidden) redacted.escalationWarning = HIDDEN_ANCESTRY_GUIDANCE;
+  if (health.firstInvalidAncestor && !keep(health.firstInvalidAncestor)) redacted.repairGuidance = HIDDEN_ANCESTRY_GUIDANCE;
+  if (health.pausedAncestors) {
+    redacted.pausedAncestors = health.pausedAncestors.filter(keep);
+    if (health.escalationWarning && redacted.pausedAncestors[0]?.id !== health.pausedAncestors[0]?.id) {
+      redacted.escalationWarning = HIDDEN_ANCESTRY_GUIDANCE;
+    }
+  }
   return redacted;
 }
