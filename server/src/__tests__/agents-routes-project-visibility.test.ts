@@ -669,11 +669,22 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
       expect(res.body).toEqual(random.body);
     }
     expect((await request(app(fixture.owner)).get(path(fixture.deliveryBound.id))).status).not.toBe(404);
+    const hiddenId = fixture.deliveryBound.id;
+    for (const variant of [
+      `/api/companies/${fixture.companyId}/AGENTS/${hiddenId}/dot-binding`,
+      `/api/Companies/${fixture.companyId}/Agents/${hiddenId}/dot-binding`,
+      `/api/companies/${fixture.companyId}/agents/%${hiddenId.charCodeAt(0).toString(16)}${hiddenId.slice(1)}/dot-binding`,
+      `/api/companies/${fixture.companyId}/agents/${hiddenId.toUpperCase()}/dot-binding`,
+    ]) {
+      const res = await client.get(variant);
+      expect(res.status, `${variant}: ${res.text}`).toBe(404);
+    }
 
     const snapshot = { name: "DeliveryChild", reportsTo: fixture.deliveryBound.id, adapterConfig: {} };
     const [revision] = await db.insert(agentConfigRevisions).values({
       companyId: fixture.companyId,
       agentId: fixture.deliveryChild.id,
+      createdByAgentId: fixture.deliveryBound.id,
       changedKeys: ["reportsTo"],
       beforeConfig: snapshot,
       afterConfig: snapshot,

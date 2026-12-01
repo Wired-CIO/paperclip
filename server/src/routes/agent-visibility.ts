@@ -24,7 +24,15 @@ export async function hiddenAgentIdsForActor(req: Request, db: Db, companyId: st
   return agentService(db).hiddenAgentIds(companyId, projectVisibility);
 }
 
-const AGENT_SCOPED_PATH = /^(?:\/companies\/[^/]+)?\/agents\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\/|$)/;
+const AGENT_SCOPED_PATH = /^(?:\/companies\/[^/]+)?\/agents\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\/|$)/i;
+
+function decodedPath(path: string) {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
 
 /**
  * Answers 404 for any `/agents/:id/...` or `/companies/:cid/agents/:id/...`
@@ -37,7 +45,7 @@ export function agentProjectVisibilityGuard(db: Db): RequestHandler {
   return async (req, res, next) => {
     try {
       if (req.actor.type !== "board" || projectAccessMode() === "off") return next();
-      const match = AGENT_SCOPED_PATH.exec(req.path);
+      const match = AGENT_SCOPED_PATH.exec(decodedPath(req.path));
       if (!match) return next();
       const [agent] = await db
         .select({ id: agents.id, companyId: agents.companyId })

@@ -3114,8 +3114,10 @@ export function agentRoutes(
     revision: Record<string, unknown> & { beforeConfig: unknown; afterConfig: unknown },
     hidden?: ReadonlySet<string> | null,
   ) {
+    const createdByHidden = typeof revision.createdByAgentId === "string" && hidden?.has(revision.createdByAgentId);
     return {
       ...revision,
+      ...(createdByHidden ? { createdByAgentId: null } : {}),
       beforeConfig: redactHiddenAncestry(redactRevisionSnapshot(revision.beforeConfig), hidden),
       afterConfig: redactHiddenAncestry(redactRevisionSnapshot(revision.afterConfig), hidden),
     };
