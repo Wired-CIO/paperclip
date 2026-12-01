@@ -3112,11 +3112,12 @@ export function agentRoutes(
 
   function redactConfigRevision(
     revision: Record<string, unknown> & { beforeConfig: unknown; afterConfig: unknown },
+    hidden?: ReadonlySet<string> | null,
   ) {
     return {
       ...revision,
-      beforeConfig: redactRevisionSnapshot(revision.beforeConfig),
-      afterConfig: redactRevisionSnapshot(revision.afterConfig),
+      beforeConfig: redactHiddenAncestry(redactRevisionSnapshot(revision.beforeConfig), hidden),
+      afterConfig: redactHiddenAncestry(redactRevisionSnapshot(revision.afterConfig), hidden),
     };
   }
 
@@ -4360,7 +4361,8 @@ export function agentRoutes(
     }
     await assertCanReadAgent(req, agent);
     const revisions = await svc.listConfigRevisions(id);
-    res.json(revisions.map((revision) => redactConfigRevision(revision)));
+    const hidden = await hiddenAgentIdsFor(req, agent.companyId);
+    res.json(revisions.map((revision) => redactConfigRevision(revision, hidden)));
   });
 
   router.get("/agents/:id/config-revisions/:revisionId", async (req, res) => {
@@ -4377,7 +4379,7 @@ export function agentRoutes(
       res.status(404).json({ error: "Revision not found" });
       return;
     }
-    res.json(redactConfigRevision(revision));
+    res.json(redactConfigRevision(revision, await hiddenAgentIdsFor(req, agent.companyId)));
   });
 
   router.post("/agents/:id/config-revisions/:revisionId/rollback", async (req, res) => {

@@ -4,6 +4,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  agentConfigRevisions,
   agents,
   companies,
   companyMemberships,
@@ -19,7 +20,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
+import { agentProjectVisibilityGuard } from "../routes/agent-visibility.js";
 import { costRoutes } from "../routes/costs.js";
+import { dotRunnerRoutes } from "../routes/dot-runner.js";
 import { renderOrgChartPng } from "../routes/org-chart-svg.js";
 import { agentService } from "../services/agents.js";
 import { UNRESTRICTED_PROJECT_VISIBILITY } from "../services/project-visibility.js";
@@ -76,8 +79,10 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
       req.actor = actor;
       next();
     });
+    instance.use("/api", agentProjectVisibilityGuard(db));
     instance.use("/api", agentRoutes(db));
     instance.use("/api", costRoutes(db));
+    instance.use("/api", dotRunnerRoutes(db));
     instance.use(errorHandler);
     return instance;
   }
@@ -649,6 +654,40 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
     expect(JSON.stringify(detail.body)).not.toContain("DeliveryBound");
     expect(detail.body.orgChainHealth.status).toBe("invalid_org_chain");
     expect(detail.body.orgChainHealth.repairGuidance).not.toContain("DeliveryBound");
+  });
+
+  it("404s company-scoped agent routes such as dot-binding for a hidden agent, and keeps hidden reportsTo out of config revisions", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    const client = request(app(fixture.salesOperator));
+    const path = (id: string) => `/api/companies/${fixture.companyId}/agents/${id}/dot-binding`;
+    const random = await client.get(path(randomUUID()));
+    expect(random.status).toBe(404);
+    for (const hidden of [fixture.deliveryBound, fixture.deliveryLead]) {
+      const res = await client.get(path(hidden.id));
+      expect(res.status, res.text).toBe(404);
+      expect(res.body).toEqual(random.body);
+    }
+    expect((await request(app(fixture.owner)).get(path(fixture.deliveryBound.id))).status).not.toBe(404);
+
+    const snapshot = { name: "DeliveryChild", reportsTo: fixture.deliveryBound.id, adapterConfig: {} };
+    const [revision] = await db.insert(agentConfigRevisions).values({
+      companyId: fixture.companyId,
+      agentId: fixture.deliveryChild.id,
+      changedKeys: ["reportsTo"],
+      beforeConfig: snapshot,
+      afterConfig: snapshot,
+    }).returning();
+    for (const url of [
+      `/api/agents/${fixture.deliveryChild.id}/config-revisions`,
+      `/api/agents/${fixture.deliveryChild.id}/config-revisions/${revision!.id}`,
+    ]) {
+      const res = await client.get(url);
+      expect(res.status, `${url}: ${res.text}`).toBe(200);
+      expect(res.text, url).not.toContain(fixture.deliveryBound.id);
+    }
+    const ownerRes = await request(app(fixture.owner)).get(`/api/agents/${fixture.deliveryChild.id}/config-revisions`);
+    expect(ownerRes.text).toContain(fixture.deliveryBound.id);
   });
 
   it("leaves reportsTo, chainOfCommand and sub-resources untouched in off and shadow modes", async () => {
