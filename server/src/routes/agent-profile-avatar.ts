@@ -3,8 +3,8 @@ import type { Db } from "@paperclipai/db";
 import { setAgentAvatarSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import type { StorageService } from "../storage/types.js";
-import { forbidden } from "../errors.js";
-import { assertCompanyAccess, getActorInfo } from "./authz.js";
+import { forbidden, notFound } from "../errors.js";
+import { assertCompanyAccess, getActorInfo, isProjectVisibilityDenial } from "./authz.js";
 import { accessService } from "../services/access.js";
 import { setAgentProfileAvatar } from "../services/agent-profile-avatar.js";
 
@@ -27,6 +27,7 @@ export function agentProfileAvatarRoutes(db: Db, storage: StorageService) {
         actor: req.actor, action: "agent_config:update",
         resource: { type: "agent", companyId, agentId },
       });
+      if (isProjectVisibilityDenial(decision)) throw notFound("Agent not found");
       if (!decision.allowed) throw forbidden(decision.explanation);
     }
     const actor = getActorInfo(req);

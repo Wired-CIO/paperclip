@@ -202,6 +202,8 @@ vi.mock("../routes/authz.js", async () => {
     getAccessibleResource,
     getActorInfo,
     hasCompanyAccess,
+    isProjectVisibilityDenial: () => false,
+    issueListProjectVisibility: async () => undefined,
   };
 });
 
