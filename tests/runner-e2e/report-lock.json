@@ -1,6 +1,6 @@
 {
-  "inputSha256": "d44e2238d0db22352b3fc884c409a47cd769b83ecec2ac5288ac1bc9ddea5eb3",
-  "outputSha256": "8ab7188a929f33b20e08b053fc96564a7dab5fe2e7880318e6dd2196e6483fa0",
-  "patchSha256": "1c23efda2aa55d3b164b3bcb28b2a866014469ad06818217bb9890dc998350d5",
-  "basis": "WiredCIO fork correction over upstream's reviewed lockfile: adds the packages/wiredcio-mcp importer and the cli better-auth 1.7.16 entry (matching the server pin) (regenerated with pnpm 9.15.4 --no-frozen-lockfile after the 2026-11-30 upstream sync, then re-resolved with --resolution-only so registry metadata matches upstream's lock). Input is upstream's committed lockfile at the merged upstream commit bc98abda0; review the patch with the sync pull request."
+  "inputSha256": "f47176419e462f4a44b99634a85cd1cafeba926b1dd06ac97459a08e13ac8135",
+  "outputSha256": "983284b889823b2574857b82a27adeeca0564a8d287257feacbf9729aa595f19",
+  "patchSha256": "b4ace583fa41661767d24f4a51b179c73a74f2d53771c054544d731d7188cd80",
+  "basis": "Generated with the trusted master lockfile refresh. Review this offline correction and its hashes with the dependency changes."
 }

@@ -29,6 +29,7 @@ import { cn } from "../lib/utils";
 import { brandChipBadge } from "../lib/status-colors";
 import { installPayload, installStateFrom, isAgentInstalled, INSTALLED_HINT } from "../lib/tool-installs";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { dedicatedGitHubIdentityFor } from "@/lib/dedicated-github-identity";
 
 function isGitHubConnection(connection: ToolConnection): boolean {
   return (connection.config?.sourceTemplateKey ?? connection.transportConfig?.sourceTemplateKey) === "github";
@@ -38,12 +39,13 @@ function isEligibleGitHubIdentityConnection(connection: ToolConnection, agentId:
   return isGitHubConnection(connection)
     && connection.enabled
     && connection.status === "active"
-    && isAgentInstalled(installStateFrom(connection.installs), agentId);
+    && (connection.credentialPolicy === "per_agent" || isAgentInstalled(installStateFrom(connection.installs), agentId));
 }
 
 function GitHubIdentitySection({
   agentName,
   dedicatedIdentity,
+  sharedIdentity = false,
   personalIdentity,
   eligibleConnectionId,
   loading,
@@ -54,6 +56,7 @@ function GitHubIdentitySection({
 }: {
   agentName: string;
   dedicatedIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
+  sharedIdentity?: boolean;
   personalIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
   eligibleConnectionId: string | null;
   loading: boolean;
@@ -91,7 +94,9 @@ function GitHubIdentitySection({
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   {dedicatedIdentity.grant.providerTenant?.github?.tokenKind === "personal_access_token"
                     ? <>Personal access token, used only by {agentName}. It powers GitHub tools only; {agentName} can&apos;t use it for git or gh. Connect GitHub with the sign-in option for that.</>
-                    : <>Used only by {agentName}. This dedicated connection takes precedence over the responsible person&apos;s GitHub.</>}
+                    : <>{sharedIdentity
+                      ? `Shared by the agents picked for ${dedicatedIdentity.connection.name}.`
+                      : `Used only by ${agentName}.`} This dedicated connection takes precedence over the responsible person&apos;s GitHub.</>}
                 </p>
               </>
             ) : (
@@ -421,13 +426,10 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
       connection,
       grant,
       currentUserId: githubGrantQueries[index]?.data?.currentUserId,
+      dedicatedAgentIds: githubGrantQueries[index]?.data?.dedicatedAgentIds ?? [],
     })),
   );
-  const dedicatedGitHubIdentity = githubIdentityRows.find(({ grant }) => (
-    grant.kind === "agent"
-    && grant.subjectAgentId === agent.id
-    && grant.status === "active"
-  )) ?? null;
+  const { row: dedicatedGitHubIdentity, shared: sharedGitHubIdentity } = dedicatedGitHubIdentityFor(githubIdentityRows, agent.id);
   const personalGitHubIdentity = githubIdentityRows.find(({ grant, currentUserId }) => (
     grant.kind === "user"
     && grant.subjectUserId === currentUserId
@@ -628,6 +630,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
       <GitHubIdentitySection
         agentName={agent.name}
         dedicatedIdentity={dedicatedGitHubIdentity}
+        sharedIdentity={sharedGitHubIdentity}
         personalIdentity={personalGitHubIdentity}
         eligibleConnectionId={eligibleGitHubConnections[0]?.id ?? null}
         onConnectDedicated={(connectionId) => startDedicatedGitHubAuth.mutate(connectionId)}

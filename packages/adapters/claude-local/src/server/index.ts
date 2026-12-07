@@ -3,7 +3,7 @@ export * from "./acp.js";
 export { getConfigSchema } from "./config-schema.js";
 export { copyClaudeBundleSkills, copyClaudeUserAgentDefinitions } from "./claude-config.js";
 export { listClaudeSkills, syncClaudeSkills } from "./skills.js";
-export { listClaudeModels, refreshClaudeModels, resetClaudeModelsCacheForTests } from "./models.js";
+export { canDiscoverClaudeModels, listClaudeModels, refreshClaudeModels, resetClaudeModelsCacheForTests } from "./models.js";
 export { testEnvironment } from "./test.js";
 export {
   claudeCliVersionAtLeast,
