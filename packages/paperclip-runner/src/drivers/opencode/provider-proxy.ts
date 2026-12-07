@@ -44,6 +44,8 @@ export interface OpenCodeProviderProxy {
   baseURL: string;
   token: string;
   traffic: OpenCodeProviderTrafficMeter;
+  /** Context window discovered from a Paperclip-routed endpoint's `/models` listing, when it reports one. */
+  contextWindow?: number;
   close(): Promise<void>;
 }
 
@@ -379,6 +381,61 @@ function buildUpstreamHeaders(input: {
 }
 
 /** Retain reusable gateway and direct provider API keys in the runner; the harness receives only a session-scoped capability. */
+const MIN_DISCOVERED_CONTEXT_WINDOW = 4_096;
+const MAX_DISCOVERED_CONTEXT_WINDOW = 10_000_000;
+
+/**
+ * Read a model's context window from an OpenAI-compatible `/models` listing.
+ * vLLM reports `max_model_len`; OpenRouter and others use `context_length`.
+ */
+export function parseModelContextWindow(body: unknown, model: string): number | undefined {
+  const entries = Array.isArray((body as { data?: unknown })?.data) ? (body as { data: unknown[] }).data : [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    if (record.id !== model) continue;
+    for (const field of ["max_model_len", "context_length", "context_window", "max_context_length"]) {
+      const value = record[field];
+      if (typeof value === "number" && Number.isInteger(value)
+        && value >= MIN_DISCOVERED_CONTEXT_WINDOW && value <= MAX_DISCOVERED_CONTEXT_WINDOW) return value;
+    }
+  }
+  return undefined;
+}
+
+/** Bounded, best-effort discovery; any failure leaves OpenCode's defaults in place. */
+async function discoverProviderContextWindow(
+  baseUrl: string, key: string, model: string, agent: HttpAgent | HttpsAgent,
+): Promise<number | undefined> {
+  const modelsUrl = new URL(`${baseUrl.replace(/\/+$/, "")}/models`);
+  try {
+    const body = await new Promise<string>((resolve, reject) => {
+      const outgoing = (modelsUrl.protocol === "https:" ? requestHttps : requestHttp)(modelsUrl, {
+        method: "GET",
+        agent,
+        headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+        signal: AbortSignal.timeout(5_000),
+      }, (response) => {
+        if ((response.statusCode ?? 0) !== 200) { response.resume(); reject(new Error("models listing unavailable")); return; }
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        response.on("data", (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > 4 * 1024 * 1024) { response.destroy(); reject(new Error("models listing too large")); return; }
+          chunks.push(chunk);
+        });
+        response.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        response.once("error", reject);
+      });
+      outgoing.once("error", reject);
+      outgoing.end();
+    });
+    return parseModelContextWindow(JSON.parse(body), model);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function startOpenCodeProviderProxy(
   route: OpenCodeProviderRoute,
   model: string,
@@ -415,6 +472,12 @@ export async function startOpenCodeProviderProxy(
   }
   const agent =
     baseOriginUrl.protocol === "https:" ? new HttpsAgent({ proxyEnv, ca }) : new HttpAgent({ proxyEnv });
+  // OpenCode's bundled catalog already carries OpenRouter limits and the direct
+  // providers; only a Paperclip-routed gateway (vLLM relay, custom endpoint) is unknown to it.
+  const contextWindow =
+    route.protocol === "openai_compatible_gateway" && !isOpenRouterUrl(route.baseUrl)
+      ? await discoverProviderContextWindow(normalizedBaseUrl, route.key, model, agent)
+      : undefined;
   const controllers = new Set<AbortController>();
   const server = createHttpServer((request, response) => {
     const controller = new AbortController();
@@ -574,6 +637,7 @@ export async function startOpenCodeProviderProxy(
     baseURL: `http://127.0.0.1:${address.port}${route.localBasePath}`,
     token,
     traffic,
+    contextWindow,
     close: async () => {
       for (const controller of controllers) controller.abort();
       agent.destroy();

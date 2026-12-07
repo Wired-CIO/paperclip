@@ -16,6 +16,7 @@ import {
 import type { LiveRunsReadTiming } from "./live-runs-timing.js";
 import type { createRunSecretRedactionRegistry, PreloadedRunRedactionRow } from "./run-secret-redaction.js";
 import { selectDashboardRunIds } from "./dashboard-run-selection.js";
+import { agentVisibilityPredicate, type ProjectVisibilityResolution } from "./project-visibility.js";
 
 type CompanyLiveRunsAccess = Parameters<typeof getHeartbeatRunReadDecisions>[1];
 type CompanyLiveRunsHeartbeat = Pick<
@@ -43,6 +44,8 @@ export interface CompanyLiveRunsRequest {
   targetRunCount: number;
   distinctTasks: boolean;
   timing: LiveRunsReadTiming;
+  /** Hides runs of agents the viewer's project visibility excludes. */
+  projectVisibility?: ProjectVisibilityResolution;
 }
 
 /**
@@ -54,7 +57,11 @@ export async function listCompanyLiveRuns(
   input: CompanyLiveRunsRequest,
 ): Promise<unknown[]> {
   const { db, access, heartbeat, runRedactions } = deps;
-  const { companyId, actor, viewerUserId, limit, targetRunCount, distinctTasks, timing } = input;
+  const { companyId, actor, viewerUserId, limit, targetRunCount, distinctTasks, timing, projectVisibility } = input;
+  const hiddenAgentFilter =
+    projectVisibility && projectVisibility.kind !== "unrestricted"
+      ? agentVisibilityPredicate(db, projectVisibility, companyId, heartbeatRuns.agentId)
+      : undefined;
 
   const columns = {
     id: heartbeatRuns.id,
@@ -97,6 +104,7 @@ export async function listCompanyLiveRuns(
       and(
         eq(heartbeatRuns.companyId, companyId),
         inArray(heartbeatRuns.status, ["queued", "running"]),
+        hiddenAgentFilter,
       ),
     )
     // Running runs first: a deep queue must not push the work actually
@@ -109,7 +117,7 @@ export async function listCompanyLiveRuns(
   if (distinctTasks) {
     // Return enough representatives for the dashboard to count cards beyond
     // its visible four, rather than stopping at the minimum display count.
-    const selectedIds = await timing.time("distinct_tasks", () => selectDashboardRunIds(db, companyId, limit));
+    const selectedIds = await timing.time("distinct_tasks", () => selectDashboardRunIds(db, companyId, limit, projectVisibility));
     const selectedRows = selectedIds.length === 0 ? [] : await timing.time("query", () => db
       .select(columns)
       .from(heartbeatRuns)
@@ -131,6 +139,7 @@ export async function listCompanyLiveRuns(
           eq(heartbeatRuns.companyId, companyId),
           not(inArray(heartbeatRuns.status, ["queued", "running"])),
           ...(activeIds.length > 0 ? [not(inArray(heartbeatRuns.id, activeIds))] : []),
+          hiddenAgentFilter,
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt))
