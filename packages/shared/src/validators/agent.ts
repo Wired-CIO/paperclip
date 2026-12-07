@@ -11,6 +11,7 @@ import { envConfigSchema } from "./secret.js";
 import { trustAuthorizationPolicySchema, trustPresetSchema } from "./trust-policy.js";
 import { agentDesiredSkillSelectionSchema } from "./adapter-skills.js";
 import { objectWithoutDefaults } from "./partial.js";
+import { agentInteractionPermissionsSchema } from "../agent-interaction-permissions.js";
 
 export const agentPermissionsSchema = z.object({
   // No schema default: the server derives the default (enabled unless the
@@ -19,6 +20,7 @@ export const agentPermissionsSchema = z.object({
   canCreateSkills: z.boolean().optional().default(true),
   trustPreset: trustPresetSchema.optional(),
   authorizationPolicy: trustAuthorizationPolicySchema.optional(),
+  interactions: agentInteractionPermissionsSchema.optional(),
 }).catchall(z.unknown());
 
 export const agentInstructionsBundleModeSchema = z.enum(["managed", "external"]);
@@ -35,6 +37,7 @@ export type UpdateAgentInstructionsBundle = z.infer<typeof updateAgentInstructio
 
 export const upsertAgentInstructionsFileSchema = z.object({
   path: z.string().min(1).max(512),
+  renameTo: z.string().min(1).max(512).optional(),
   content: z.string().max(1024 * 1024),
   baseRevisionId: z.string().uuid().nullable().optional(),
   baseHash: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
@@ -90,6 +93,7 @@ export const agentRuntimeConfigSchema = z.object({
   // managed connection — to fall back to an agent's own CLAUDE_CONFIG_DIR seat
   // — could only be done with a SQL update.
   aiConnection: aiConnectionBindingSchema.optional().nullable(),
+  cloudTrialInference: z.boolean().optional(),
   debug: z.object({
     providerTrace: z.literal("raw").optional(),
   }).strict().optional(),
@@ -298,7 +302,7 @@ export const wakeAgentSchema = z.object({
 export type WakeAgent = z.infer<typeof wakeAgentSchema>;
 
 export const resetAgentSessionSchema = z.object({
-  taskKey: z.string().min(1).optional().nullable(),
+  taskKey: z.string().trim().min(1).optional().nullable(),
 });
 
 export type ResetAgentSession = z.infer<typeof resetAgentSessionSchema>;
@@ -314,6 +318,7 @@ export const testAdapterEnvironmentSchema = z.object({
     OPENAI_API_KEY: z.string().max(16384),
     OPENROUTER_API_KEY: z.string().max(16384),
     GEMINI_API_KEY: z.string().max(16384),
+    GOOGLE_GENERATIVE_AI_API_KEY: z.string().max(16384),
     XAI_API_KEY: z.string().max(16384),
     GROQ_API_KEY: z.string().max(16384),
     OPENCODE_API_KEY: z.string().max(16384),
@@ -342,6 +347,7 @@ export const updateAgentPermissionsSchema = z.object({
   canAssignTasks: z.boolean(),
   trustPreset: trustPresetSchema.optional(),
   authorizationPolicy: trustAuthorizationPolicySchema.optional(),
+  interactions: z.never({ error: "Use /api/agents/:id/interaction-permissions to change interaction permissions" }).optional(),
 });
 
 export type UpdateAgentPermissions = z.infer<typeof updateAgentPermissionsSchema>;

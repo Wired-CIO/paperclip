@@ -62,6 +62,7 @@ export const ALLOWLIST = new Set([
   "ui/src/artifact-directions/main.tsx:retry-false",
   "ui/src/wizard-preview-main.tsx:retry-false",
   "ui/src/fixtures/TaskChatPerfHarness.tsx:retry-false",
+  // WiredCIO fork: upstream pruned this jsdom support file; the fork keeps it for the New Agent project-bindings cases.
   "ui/src/pages/NewAgent.test-support.tsx:retry-false",
   "ui/src/components/TaskChatThread.tsx:is-error-render",
   "ui/src/components/transcript/RunTranscriptView.tsx:is-error-render",
