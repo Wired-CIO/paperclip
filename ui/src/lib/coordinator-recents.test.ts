@@ -36,6 +36,7 @@ const makeProject = (id: string, updatedAt: number): Project => ({
   id,
   companyId: "company-1",
   urlKey: id,
+  categoryId: null,
   goalId: null,
   goalIds: [],
   goals: [],
