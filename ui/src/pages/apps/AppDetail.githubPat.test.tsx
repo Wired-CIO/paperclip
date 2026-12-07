@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// WiredCIO fork: upstream restored AppDetail.test.tsx with different cases; the fork's
+// Wired CIO fork: upstream restored AppDetail.test.tsx with different cases; the fork's
 // personal-access-token identity case (GitHub PAT owner, 280abd33c) lives in this file.
 
 import { flushSync } from "react-dom";
