@@ -448,6 +448,32 @@ describeEmbeddedPostgres("artifacts: standalone bindings, starred and groupBy (W
       expect(Object.keys(res.body.documentStarredAt)).not.toContain(fixture.standalone.deliveryBound.id);
     });
 
+    it("answers an unstar of a hidden document with the random-id 404", async () => {
+      const fixture = await seed();
+      const operator = request(app(fixture.salesOperator));
+
+      const hidden = await operator.put(starPath(fixture.companyId, fixture.standalone.deliveryBound.id)).send({ starred: false });
+      const random = await operator.put(starPath(fixture.companyId, randomUUID())).send({ starred: false });
+
+      expect(random.status).toBe(404);
+      expect(hidden.status).toBe(404);
+      expect(hidden.text).toBe(random.text);
+    });
+
+    it("applies no gate in shadow mode", async () => {
+      const fixture = await seed();
+      vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "shadow");
+
+      await request(app(fixture.salesOperator))
+        .put(starPath(fixture.companyId, fixture.standalone.deliveryBound.id))
+        .send({ starred: true })
+        .expect(200);
+      const res = await request(app(fixture.salesOperator))
+        .get(`/api/companies/${fixture.companyId}/resource-memberships/me`)
+        .expect(200);
+      expect(res.body.starredDocumentIds).toContain(fixture.standalone.deliveryBound.id);
+    });
+
     it("shows the owner every starred document, and the operator everything when the mode is off", async () => {
       const fixture = await seed();
       const all = [fixture.standalone.deliveryBound.id, fixture.standalone.salesBound.id, fixture.standalone.unowned.id];
