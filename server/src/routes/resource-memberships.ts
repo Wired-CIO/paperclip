@@ -5,7 +5,7 @@ import {
   updateResourceMembershipSchema,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { getActorInfo } from "./authz.js";
+import { getActorInfo, issueListProjectVisibility } from "./authz.js";
 import { logActivity, resourceMembershipService } from "../services/index.js";
 
 function requireBoardUserId(req: Request, res: Response): string | null {
@@ -61,7 +61,8 @@ export function resourceMembershipRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const userId = requireBoardUserId(req, res);
     if (!userId) return;
-    res.json(await svc.listForUser(companyId, userId, req.actor));
+    const projectVisibility = await issueListProjectVisibility(req, db, companyId);
+    res.json(await svc.listForUser(companyId, userId, req.actor, { projectVisibility }));
   });
 
   router.put(
@@ -144,6 +145,7 @@ export function resourceMembershipRoutes(db: Db) {
         userId,
         starred: req.body.starred,
         actor: req.actor,
+        projectVisibility: await issueListProjectVisibility(req, db, companyId),
       });
       if (result.changed && result.changeKind) {
         await logMembershipChange(db, req, {

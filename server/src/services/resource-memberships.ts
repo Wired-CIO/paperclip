@@ -16,6 +16,7 @@ import type {
 } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
+import { documentVisibilityPredicate, type ProjectVisibilityResolution } from "./project-visibility.js";
 import { logger } from "../middleware/logger.js";
 
 type BoardActor = {
@@ -175,7 +176,12 @@ export function resourceMembershipService(db: Db, options: ResourceMembershipSer
   }
 
   return {
-    async listForUser(companyId: string, userId: string, actor: BoardActor): Promise<ResourceMemberships> {
+    async listForUser(
+      companyId: string,
+      userId: string,
+      actor: BoardActor,
+      options: { projectVisibility?: ProjectVisibilityResolution } = {},
+    ): Promise<ResourceMemberships> {
       assertBoardSelfMembershipAccess(actor, companyId, userId);
       const [projectRows, agentRows, documentRows] = await Promise.all([
         db
@@ -226,6 +232,9 @@ export function resourceMembershipService(db: Db, options: ResourceMembershipSer
           .where(and(
             eq(documentMemberships.companyId, companyId),
             eq(documentMemberships.userId, userId),
+            options.projectVisibility
+              ? documentVisibilityPredicate(db, options.projectVisibility, companyId, documents.id)
+              : undefined,
           )),
       ]);
       const starEligibleProjectRows = projectRows.filter((row) => row.starredAt && !row.projectArchivedAt);
@@ -451,11 +460,23 @@ export function resourceMembershipService(db: Db, options: ResourceMembershipSer
       documentId: string;
       starred: boolean;
       actor: BoardActor;
+      projectVisibility?: ProjectVisibilityResolution;
     }): Promise<MembershipUpdateResult> {
       const document = await db.query.documents.findFirst({
         where: eq(documents.id, input.documentId),
       });
       if (!document || document.companyId !== input.companyId) throw notFound("Document not found");
+      if (input.projectVisibility) {
+        const visible = await db
+          .select({ id: documents.id })
+          .from(documents)
+          .where(and(
+            eq(documents.id, document.id),
+            documentVisibilityPredicate(db, input.projectVisibility, input.companyId, documents.id),
+          ))
+          .then((rows) => rows.length > 0);
+        if (!visible) throw notFound("Document not found");
+      }
 
       const decision = await assertMutationAllowed({
         actor: input.actor,
