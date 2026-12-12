@@ -4,6 +4,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  agentConfigRevisions,
   agents,
   companies,
   companyMemberships,
@@ -19,6 +20,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
+import { agentProjectVisibilityGuard } from "../routes/agent-visibility.js";
+import { costRoutes } from "../routes/costs.js";
+import { dotRunnerRoutes } from "../routes/dot-runner.js";
 import { renderOrgChartPng } from "../routes/org-chart-svg.js";
 import { agentService } from "../services/agents.js";
 import { UNRESTRICTED_PROJECT_VISIBILITY } from "../services/project-visibility.js";
@@ -75,7 +79,10 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
       req.actor = actor;
       next();
     });
+    instance.use("/api", agentProjectVisibilityGuard(db));
     instance.use("/api", agentRoutes(db));
+    instance.use("/api", costRoutes(db));
+    instance.use("/api", dotRunnerRoutes(db));
     instance.use(errorHandler);
     return instance;
   }
@@ -152,7 +159,9 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
 
     const ownerId = `user-${randomUUID()}`;
     const salesOperatorId = `user-${randomUUID()}`;
+    const salesManagerId = `user-${randomUUID()}`;
     await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: salesManagerId, status: "active", membershipRole: "operator" },
       { companyId, principalType: "user", principalId: ownerId, status: "active", membershipRole: "owner" },
       { companyId, principalType: "user", principalId: salesOperatorId, status: "active", membershipRole: "operator" },
     ]);
@@ -164,11 +173,24 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
       scope: { categoryIds: [sales!.id] },
       grantedByUserId: null,
     });
+    await db.insert(principalPermissionGrants).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: salesManagerId,
+        permissionKey: "projects:access",
+        scope: { categoryIds: [sales!.id] },
+        grantedByUserId: null,
+      },
+      { companyId, principalType: "user", principalId: salesManagerId, permissionKey: "agents:create", scope: null, grantedByUserId: null },
+      { companyId, principalType: "user", principalId: ownerId, permissionKey: "agents:create", scope: null, grantedByUserId: null },
+    ]);
 
     return {
       companyId,
       owner: actorFor(companyId, ownerId, "owner"),
       salesOperator: actorFor(companyId, salesOperatorId, "operator"),
+      salesManager: actorFor(companyId, salesManagerId, "operator"),
       boss,
       unbound,
       salesBound,
@@ -476,6 +498,222 @@ describeEmbeddedPostgres("agent routes honour project visibility", () => {
       expect(detail.status, `${mode}: ${detail.text}`).toBe(200);
       const org = await request(app(fixture.salesOperator)).get(`/api/companies/${fixture.companyId}/org`);
       expect(flatten(org.body as OrgNode[]), mode).toEqual(ALL_NAMES);
+    }
+  });
+
+  it("404s a hidden agent's runtime-state, task-sessions, reset-session and keys like a random id, even with agents:create", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    const client = request(app(fixture.salesManager));
+    const calls = [
+      ["get", (id: string) => `/api/agents/${id}/runtime-state`],
+      ["get", (id: string) => `/api/agents/${id}/task-sessions`],
+      ["post", (id: string) => `/api/agents/${id}/runtime-state/reset-session`],
+      ["get", (id: string) => `/api/agents/${id}/keys`],
+      ["post", (id: string) => `/api/agents/${id}/keys`],
+      ["delete", (id: string) => `/api/agents/${id}/keys/${randomUUID()}`],
+    ] as const;
+
+    for (const [method, path] of calls) {
+      const random = await client[method](path(randomUUID())).send({ name: "k" });
+      expect(random.status, path("x")).toBe(404);
+      for (const hidden of [fixture.deliveryBound, fixture.deliveryLead]) {
+        const res = await client[method](path(hidden.id)).send({ name: "k" });
+        expect(res.status, `${method} ${path(hidden.name)}: ${res.text}`).toBe(404);
+        expect(res.body, path(hidden.name)).toEqual(random.body);
+      }
+    }
+
+    for (const path of [`/api/agents/${fixture.salesBound.id}/runtime-state`, `/api/agents/${fixture.salesBound.id}/keys`]) {
+      const res = await client.get(path);
+      expect(res.status, `${path}: ${res.text}`).toBe(200);
+    }
+    const owner = request(app(fixture.owner));
+    for (const path of [`/api/agents/${fixture.deliveryBound.id}/runtime-state`, `/api/agents/${fixture.deliveryBound.id}/keys`]) {
+      const res = await owner.get(path);
+      expect(res.status, `${path}: ${res.text}`).toBe(200);
+    }
+  });
+
+  it("404s a hidden agent's instructions-bundle family like a random id for a restricted operator", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    const paths = (id: string) => [
+      `/api/agents/${id}/instructions-bundle`,
+      `/api/agents/${id}/instructions-bundle/file?path=AGENTS.md`,
+      `/api/agents/${id}/instructions-bundle/candidates`,
+      `/api/agents/${id}/instructions-bundle/history`,
+    ];
+    for (const actor of [fixture.salesOperator, fixture.salesManager]) {
+      const client = request(app(actor));
+      const missing = paths(randomUUID());
+      for (const [index, path] of paths(fixture.deliveryBound.id).entries()) {
+        const res = await client.get(path);
+        const random = await client.get(missing[index]!);
+        expect(res.status, `${path}: ${res.text}`).toBe(404);
+        expect(res.body, path).toEqual(random.body);
+      }
+    }
+  });
+
+  it("keeps hidden ancestors out of a visible agent's reportsTo, chainOfCommand and orgChainHealth", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    const hiddenNames = ["DeliveryBound"];
+    const check = (value: unknown, label: string) => {
+      const body = JSON.stringify(value);
+      expect(body, label).not.toContain(fixture.deliveryBound.id);
+      for (const name of hiddenNames) expect(body, label).not.toContain(name);
+    };
+
+    for (const actor of [fixture.salesOperator, fixture.salesManager]) {
+      const client = request(app(actor));
+      const child = await client.get(`/api/agents/${fixture.deliveryChild.id}`);
+      expect(child.status, child.text).toBe(200);
+      check(child.body, "detail child");
+      expect(child.body.reportsTo).toBeNull();
+      expect(child.body.chainOfCommand).toEqual([]);
+
+      const grandchild = await client.get(`/api/agents/${fixture.deliveryGrandchild.id}`);
+      expect(grandchild.status, grandchild.text).toBe(200);
+      check(grandchild.body, "detail grandchild");
+      expect(grandchild.body.chainOfCommand.map((entry: { name: string }) => entry.name)).toEqual(["DeliveryChild"]);
+      expect(grandchild.body.orgChainHealth.fullChain.map((entry: { name: string }) => entry.name)).toEqual([
+        "DeliveryGrandchild",
+        "DeliveryChild",
+      ]);
+
+      const list = await client.get(`/api/companies/${fixture.companyId}/agents`);
+      expect(list.status, list.text).toBe(200);
+      check(list.body, "list");
+      const configs = await client.get(`/api/companies/${fixture.companyId}/agent-configurations`);
+      check(configs.body, "agent-configurations");
+      const configuration = await client.get(`/api/agents/${fixture.deliveryChild.id}/configuration`);
+      expect(configuration.status, configuration.text).toBe(200);
+      check(configuration.body, "configuration");
+
+      const unbound = await client.get(`/api/agents/${fixture.unbound.id}`);
+      expect(unbound.body.reportsTo).toBe(fixture.boss.id);
+      expect(unbound.body.chainOfCommand.map((entry: { name: string }) => entry.name)).toEqual(["Boss"]);
+    }
+
+    const owner = await request(app(fixture.owner)).get(`/api/agents/${fixture.deliveryGrandchild.id}`);
+    expect(owner.body.chainOfCommand.map((entry: { name: string }) => entry.name)).toEqual([
+      "DeliveryChild",
+      "DeliveryBound",
+      "Boss",
+    ]);
+    expect((await request(app(fixture.owner)).get(`/api/agents/${fixture.deliveryChild.id}`)).body.reportsTo).toBe(
+      fixture.deliveryBound.id,
+    );
+  });
+
+  it("404s a hidden agent on budgets and project-access like a random id, and redacts the budgets response", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    const client = request(app(fixture.salesManager));
+    const calls = [
+      ["patch", (id: string) => `/api/agents/${id}/budgets`, { budgetMonthlyCents: 500 }],
+      ["get", (id: string) => `/api/agents/${id}/project-access`, undefined],
+      ["post", (id: string) => `/api/agents/${id}/project-access`, { projectIds: [randomUUID()] }],
+    ] as const;
+    for (const [method, path, body] of calls) {
+      const random = await client[method](path(randomUUID())).send(body);
+      expect(random.status, path("x")).toBe(404);
+      for (const hidden of [fixture.deliveryBound, fixture.deliveryLead]) {
+        const res = await client[method](path(hidden.id)).send(body);
+        expect(res.status, `${method} ${path(hidden.name)}: ${res.text}`).toBe(404);
+        expect(res.body, path(hidden.name)).toEqual(random.body);
+      }
+    }
+    const [unchanged] = await db.select().from(agents).where(eq(agents.id, fixture.deliveryBound.id));
+    expect(unchanged!.budgetMonthlyCents).toBe(0);
+
+    const child = await client.patch(`/api/agents/${fixture.deliveryChild.id}/budgets`).send({ budgetMonthlyCents: 500 });
+    expect(child.status, child.text).toBe(200);
+    expect(JSON.stringify(child.body)).not.toContain(fixture.deliveryBound.id);
+    expect(child.body.reportsTo).toBeNull();
+  });
+
+  it("does not name a hidden terminated manager in mutation responses or 409 guidance", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, fixture.deliveryBound.id));
+    const client = request(app(fixture.salesManager));
+    const seen: Array<[number, string]> = [];
+    for (const path of ["wakeup", "heartbeat/invoke", "resume", "clear-error"]) {
+      const res = await client.post(`/api/agents/${fixture.deliveryChild.id}/${path}`).send({});
+      seen.push([res.status, path]);
+      expect(res.text, `${path}: ${res.text}`).not.toContain("DeliveryBound");
+      expect(res.text, path).not.toContain(fixture.deliveryBound.id);
+    }
+    expect(seen.some(([status]) => status === 409), JSON.stringify(seen)).toBe(true);
+    const pause = await client.post(`/api/agents/${fixture.salesBound.id}/pause`).send({});
+    expect(pause.status, pause.text).toBe(200);
+    const detail = await client.get(`/api/agents/${fixture.deliveryGrandchild.id}`);
+    expect(JSON.stringify(detail.body)).not.toContain("DeliveryBound");
+    expect(detail.body.orgChainHealth.status).toBe("invalid_org_chain");
+    expect(detail.body.orgChainHealth.repairGuidance).not.toContain("DeliveryBound");
+  });
+
+  it("404s company-scoped agent routes such as dot-binding for a hidden agent, and keeps hidden reportsTo out of config revisions", async () => {
+    vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+    const fixture = await seed();
+    const client = request(app(fixture.salesOperator));
+    const path = (id: string) => `/api/companies/${fixture.companyId}/agents/${id}/dot-binding`;
+    const random = await client.get(path(randomUUID()));
+    expect(random.status).toBe(404);
+    for (const hidden of [fixture.deliveryBound, fixture.deliveryLead]) {
+      const res = await client.get(path(hidden.id));
+      expect(res.status, res.text).toBe(404);
+      expect(res.body).toEqual(random.body);
+    }
+    expect((await request(app(fixture.owner)).get(path(fixture.deliveryBound.id))).status).not.toBe(404);
+    const hiddenId = fixture.deliveryBound.id;
+    for (const variant of [
+      `/api/companies/${fixture.companyId}/AGENTS/${hiddenId}/dot-binding`,
+      `/api/Companies/${fixture.companyId}/Agents/${hiddenId}/dot-binding`,
+      `/api/companies/${fixture.companyId}/agents/%${hiddenId.charCodeAt(0).toString(16)}${hiddenId.slice(1)}/dot-binding`,
+      `/api/companies/${fixture.companyId}/agents/${hiddenId.toUpperCase()}/dot-binding`,
+      `/api/companies/${fixture.companyId}/agents/%20${hiddenId}/dot-binding`,
+    ]) {
+      const res = await client.get(variant);
+      expect(res.status, `${variant}: ${res.text}`).toBe(404);
+    }
+
+    const snapshot = { name: "DeliveryChild", reportsTo: fixture.deliveryBound.id, adapterConfig: {} };
+    const [revision] = await db.insert(agentConfigRevisions).values({
+      companyId: fixture.companyId,
+      agentId: fixture.deliveryChild.id,
+      createdByAgentId: fixture.deliveryBound.id,
+      changedKeys: ["reportsTo"],
+      beforeConfig: snapshot,
+      afterConfig: snapshot,
+    }).returning();
+    for (const url of [
+      `/api/agents/${fixture.deliveryChild.id}/config-revisions`,
+      `/api/agents/${fixture.deliveryChild.id}/config-revisions/${revision!.id}`,
+    ]) {
+      const res = await client.get(url);
+      expect(res.status, `${url}: ${res.text}`).toBe(200);
+      expect(res.text, url).not.toContain(fixture.deliveryBound.id);
+    }
+    const ownerRes = await request(app(fixture.owner)).get(`/api/agents/${fixture.deliveryChild.id}/config-revisions`);
+    expect(ownerRes.text).toContain(fixture.deliveryBound.id);
+  });
+
+  it("leaves reportsTo, chainOfCommand and sub-resources untouched in off and shadow modes", async () => {
+    const fixture = await seed();
+    for (const mode of ["off", "shadow"]) {
+      vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", mode);
+      const client = request(app(fixture.salesManager));
+      const child = await client.get(`/api/agents/${fixture.deliveryChild.id}`);
+      expect(child.body.reportsTo, mode).toBe(fixture.deliveryBound.id);
+      expect(child.body.chainOfCommand.map((entry: { name: string }) => entry.name), mode).toEqual(["DeliveryBound", "Boss"]);
+      for (const path of ["runtime-state", "task-sessions", "keys"]) {
+        const res = await client.get(`/api/agents/${fixture.deliveryBound.id}/${path}`);
+        expect(res.status, `${mode} ${path}: ${res.text}`).toBe(200);
+      }
     }
   });
 
