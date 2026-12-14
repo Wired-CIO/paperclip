@@ -21,13 +21,12 @@ import type {
   RecordStatusOption,
 } from "@paperclipai/shared";
 import { badRequest } from "../../errors.js";
-import { issueReadSqlCondition } from "../authorization.js";
 import {
   assertDatabasePermission,
   evaluateEffectivePermissions,
   isUuid,
   loadDatabasePermissionRows,
-  toAuthorizationActorForRecords,
+  recordIssueReadSqlCondition,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -373,7 +372,7 @@ async function buildFilterConditionInTx(
   }
   if (lowerField === "haslinkedtasks" || lowerField === "has_linked_tasks") {
     const issueReadCond = actor
-      ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
+      ? await recordIssueReadSqlCondition(tx, actor, companyId)
       : sql`true`;
     const hasLinkSql = sql`EXISTS (
       SELECT 1 FROM ${recordIssueLinks} ril

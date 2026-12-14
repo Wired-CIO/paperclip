@@ -1,11 +1,13 @@
 import { Router, type Request } from "express";
 import { pipeline } from "node:stream/promises";
-import type { Db } from "@paperclipai/db";
+import { agents, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import { createComputerFileUploadSessionSchema } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { agentService, logActivity } from "../services/index.js";
 import type { ComputerFileUploadService } from "../services/computer-file-upload.js";
+import { agentVisibilityPredicate } from "../services/project-visibility.js";
 import type { StorageService } from "../storage/types.js";
 import {
   assertAuthenticated,
@@ -13,6 +15,7 @@ import {
   assertCompanyAccess,
   getActorInfo,
   hasCompanyAccess,
+  issueListProjectVisibility,
 } from "./authz.js";
 
 function resolveLocalTransferBaseUrl(
@@ -78,6 +81,19 @@ export function computerFileUploadRoutes(
   const router = Router();
   const agentsSvc = agentService(db);
 
+  // A project-hidden agent answers exactly like a missing one, as the agent
+  // routes do; a 403 would confirm it exists. Nothing narrows outside enforce.
+  async function assertAgentVisible(req: Request, agent: { id: string; companyId: string }) {
+    const visibility = await issueListProjectVisibility(req, db, agent.companyId, { includeCloudTenant: true });
+    if (!visibility) return;
+    const [visible] = await db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.id, agent.id), agentVisibilityPredicate(db, visibility, agent.companyId, agents.id)))
+      .limit(1);
+    if (!visible) throw notFound("Agent not found");
+  }
+
   router.post(
     "/agents/:agentId/computer/files/upload-sessions",
     validate(createComputerFileUploadSessionSchema),
@@ -90,6 +106,7 @@ export function computerFileUploadRoutes(
         throw notFound("Agent not found");
       }
       assertCompanyAccess(req, agent.companyId);
+      await assertAgentVisible(req, agent);
 
       const session = await uploadService.createSession({
         companyId: agent.companyId,
@@ -135,6 +152,7 @@ export function computerFileUploadRoutes(
         throw notFound("Agent not found");
       }
       assertCompanyAccess(req, agent.companyId);
+      await assertAgentVisible(req, agent);
 
       const { result, alreadyCommitted } = await uploadService.commitSession({
         companyId: agent.companyId,

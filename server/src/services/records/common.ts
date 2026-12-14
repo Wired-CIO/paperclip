@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql, type SQL } from "drizzle-orm";
 import {
   agents,
   companyMemberships,
+  issues,
   recordDatabasePermissions,
   recordDatabases,
   type Db,
@@ -38,7 +39,8 @@ import {
   type RecordView,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
-import { authorizationService, type AuthorizationActor } from "../authorization.js";
+import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
+import { listProjectVisibilityForActor, projectColumnPredicate } from "../project-visibility.js";
 
 export type DbOrTx = Db;
 
@@ -56,6 +58,24 @@ export interface RecordServiceActor {
 }
 
 const RECORD_RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The issue read condition a record read applies to linked tasks: the
+ * private-task condition plus, for a board user whose project access is
+ * restricted, the projects they can see. A linked task outside those projects
+ * is neither listed nor counted, matching the issue list.
+ */
+export async function recordIssueReadSqlCondition(
+  tx: DbOrTx,
+  actor: RecordServiceActor,
+  companyId: string,
+): Promise<SQL<boolean>> {
+  const authActor = toAuthorizationActorForRecords(actor, companyId);
+  const readCondition = await issueReadSqlCondition(tx as Db, authActor);
+  const visibility = await listProjectVisibilityForActor(tx as Db, authActor, companyId);
+  if (!visibility) return readCondition;
+  return sql<boolean>`(${readCondition} and ${projectColumnPredicate(visibility, issues.projectId)})`;
+}
 
 export function toAuthorizationActorForRecords(
   actor: RecordServiceActor,

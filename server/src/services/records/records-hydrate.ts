@@ -31,7 +31,7 @@ import {
   type RecordLinkedIssueSummary,
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
-import { authorizationService, issueReadSqlCondition } from "../authorization.js";
+import { authorizationService } from "../authorization.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
@@ -39,6 +39,7 @@ import {
   isUuid,
   loadDatabasePermissionRows,
   mapDocumentSummary,
+  recordIssueReadSqlCondition,
   toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
@@ -320,7 +321,7 @@ export async function hydrateCompanyRecordsInTx(params: {
     .map((r) => r.documentId)
     .filter((id): id is string => Boolean(id));
   const issueReadCond = actor
-    ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
+    ? await recordIssueReadSqlCondition(tx, actor, companyId)
     : undefined;
 
   const [relationsByRecordId, attachmentsResult, issueCountRows, docRows] = await Promise.all([
@@ -458,7 +459,7 @@ export async function hydrateCompanyRecordDetailInTx(params: {
       ? loadDatabasePermissionRows(tx, companyId, database.id)
       : Promise.resolve(undefined),
     actor
-      ? issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
+      ? recordIssueReadSqlCondition(tx, actor, companyId)
       : Promise.resolve(undefined),
   ]);
 

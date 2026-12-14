@@ -8,6 +8,7 @@ import {
   type AuthorizationResource,
 } from "../services/authorization.js";
 import {
+  listProjectVisibilityForActor,
   projectAccessMode,
   resolveProjectVisibility,
   type ProjectVisibilityResolution,
@@ -466,18 +467,7 @@ export async function issueListProjectVisibility(
   companyId: string,
   options: { includeCloudTenant?: boolean } = {},
 ): Promise<ProjectVisibilityResolution | undefined> {
-  if (projectAccessMode() !== "enforce") return undefined;
-  const actor = req.actor;
-  if (actor.type !== "board" || !actor.userId) return undefined;
-  if (actor.source === "local_implicit") return undefined;
-  if (actor.source === "cloud_tenant" && !options.includeCloudTenant) return undefined;
-  if (actor.isInstanceAdmin) return undefined;
-  const resolution = await resolveProjectVisibility(db, {
-    companyId,
-    principalType: "user",
-    principalId: actor.userId,
-  });
-  return resolution.kind === "unrestricted" ? undefined : resolution;
+  return listProjectVisibilityForActor(db, req.actor, companyId, options);
 }
 
 /**
