@@ -147,7 +147,7 @@ const heartbeatRunSummaryListColumns = {
 const heartbeatRunListContextRecord = sql`lateral jsonb_to_record(
   case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
     then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end
-) as run_context("issueId" text, "taskId" text, "taskKey" text,
+) as run_context("issueId" text, "taskId" text, "taskKey" text, "source" text,
   "commentId" text, "wakeCommentId" text, "wakeReason" text,
   "wakeSource" text, "wakeTriggerDetail" text)`;
 
@@ -173,6 +173,7 @@ const heartbeatRunListContextColumns = {
   contextWakeReason: sql<string | null>`run_context."wakeReason"`.as("contextWakeReason"),
   contextWakeSource: sql<string | null>`run_context."wakeSource"`.as("contextWakeSource"),
   contextWakeTriggerDetail: sql<string | null>`run_context."wakeTriggerDetail"`.as("contextWakeTriggerDetail"),
+  contextTriggeredByRoutine: sql<boolean | null>`run_context."source" = 'routine.dispatch'`.as("contextTriggeredByRoutine"),
 } as const;
 
 const heartbeatRunListResultColumns = {
@@ -1943,6 +1944,7 @@ export function createHeartbeatRunState(db: Db) {
           contextWakeReason,
           contextWakeSource,
           contextWakeTriggerDetail,
+          contextTriggeredByRoutine,
           resultSummary,
           resultResult,
           resultMessage,
@@ -1963,6 +1965,7 @@ export function createHeartbeatRunState(db: Db) {
 
         return {
           ...rest,
+          ...(contextTriggeredByRoutine ? { triggeredByRoutine: true as const } : {}),
           // Saved runs from earlier releases may promise a storage retry no wait owns.
           ...("error" in rest ? { error: presentStorageFailureMessage(rest) ?? null } : {}),
           contextSnapshot: summarizeHeartbeatRunContextSnapshot({

@@ -104,3 +104,11 @@ export {
 export { ensureGrokProjectConfigGitExcluded, GROK_GIT_EXCLUDE_ENTRY } from "./mcp-config.js";
 
 export { DEFAULT_GROK_MCP_TOOL_TIMEOUT_SEC } from "./mcp-config.js";
+export {
+  GROK_BROWSER_LOGIN_COMMAND,
+  isGrokSignInMenu,
+  parseGrokBrowserLoginPrompt,
+  runGrokBrowserLogin,
+  type GrokBrowserLoginDriver,
+  type GrokBrowserLoginPrompt,
+} from "./browser-login.js";

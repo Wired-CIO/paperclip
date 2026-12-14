@@ -662,7 +662,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               : null,
             agent: {
               id: actor.agentId ?? null,
-              name: actor.actorType === "user" ? "Board" : "Agent",
+              name: actor.actorType === "user" ? "User" : "Agent",
               companyId: existing.companyId,
             },
             recorder,
@@ -679,7 +679,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
           return await runWorkspaceJobForControl({
             actor: {
               id: actor.agentId ?? null,
-              name: actor.actorType === "user" ? "Board" : "Agent",
+              name: actor.actorType === "user" ? "User" : "Agent",
               companyId: existing.companyId,
             },
             issue: existing.sourceIssueId
@@ -911,7 +911,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                 db,
                 actor: {
                   id: actor.agentId ?? null,
-                  name: actor.actorType === "user" ? "Board" : "Agent",
+                  name: actor.actorType === "user" ? "User" : "Agent",
                   companyId: existing.companyId,
                 },
                 issue: existing.sourceIssueId
@@ -969,7 +969,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               db,
               actor: {
                 id: actor.agentId ?? null,
-                name: actor.actorType === "user" ? "Board" : "Agent",
+                name: actor.actorType === "user" ? "User" : "Agent",
                 companyId: existing.companyId,
               },
               issue: existing.sourceIssueId

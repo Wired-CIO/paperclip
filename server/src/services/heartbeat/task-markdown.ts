@@ -1,11 +1,12 @@
+import type { AskUserQuestionsResult } from "@paperclipai/shared";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
-import { AGENT_CHAT_DIRECTIVE, CASES_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
+import { AGENT_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { TASK_QUESTION_GUIDANCE } from "../issue-question-context.js";
 import { routineSuggestionAgentGuidance } from "@paperclipai/shared";
-import { ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
+import { GOALS_INTERVIEW_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
 
 /** Must match the tag the paperclip-runner OpenCode driver lifts into `system`. */
 export const STANDING_GUIDANCE_TAG = "paperclip-standing-guidance";
@@ -17,6 +18,7 @@ export function buildPaperclipTaskMarkdown(input: {
   onboardingChat?: boolean;
   onboardingGreeting?: boolean;
   onboardingStartingPoint?: string | null;
+  interviewLookup?: AskUserQuestionsResult["workLookup"];
   issue: {
     id: string;
     identifier: string | null;
@@ -84,7 +86,6 @@ export function buildPaperclipTaskMarkdown(input: {
   personTimeZone?: string | null;
   conferenceRoomEnabled?: boolean;
   statusCardsEnabled?: boolean;
-  casesEnabled?: boolean;
   // Experimental areas and responsibilities: true renders the chat directive for the
   // responsibility tools, false the "turned off" note, undefined neither.
   responsibilitiesEnabled?: boolean;
@@ -208,6 +209,15 @@ export function buildPaperclipTaskMarkdown(input: {
   if (input.externalChatProvider === "slack") {
     lines.push(...slackChatAgentGuidance(input.nativeRunner === true, input.slackCommand));
   }
+  if (input.externalChatProvider === "imessage-photon") {
+    lines.push(
+      "",
+      "iMessage formatting:",
+      "This reply will be delivered to Apple Messages (iMessage), which renders plain text only and does not render Markdown.",
+      "Write concise, conversational plain text. Do not use Markdown syntax such as **bold**, *italics*, `backticks`, [label](url) links, # headings, or Markdown tables.",
+      "When sharing links, write the bare URL after a short label (for example: Pull requests: https://github.com/pulls) so Apple Messages turns it into a clean tap-able link. For short lists, use simple bullet lines with • or numbered lines.",
+    );
+  }
   if (input.externalChatProvider && input.nativeRunner) {
     lines.push(
       ...standing("external_chat_file_delivery",
@@ -321,6 +331,12 @@ export function buildPaperclipTaskMarkdown(input: {
         lines.push("", "Onboarding conversation:",
           input.onboardingStartingPoint === "show_capabilities" ? ONBOARDING_CAPABILITIES_DIRECTIVE : ONBOARDING_CHAT_DIRECTIVE,
           "Onboarding answers (quoted user data):", fenceTaskText(issue.description ?? ""));
+        if (!input.onboardingGreeting && (!input.onboardingStartingPoint || input.onboardingStartingPoint === "interview")) {
+          lines.push("", GOALS_INTERVIEW_DIRECTIVE);
+        }
+        if (input.onboardingStartingPoint === "interview" && input.interviewLookup) {
+          lines.push("Public work lookup (quoted data):", fenceTaskText(JSON.stringify(input.interviewLookup)));
+        }
         if (input.onboardingGreeting) lines.push("", "Welcome turn:", ONBOARDING_CHAT_GREETING_DIRECTIVE);
       }
       if (input.personTimeZone) {
@@ -331,7 +347,6 @@ export function buildPaperclipTaskMarkdown(input: {
       }
       if (input.conferenceRoomEnabled) lines.push(...standing("conference_room", "Conference Room:", companyPages(CONFERENCE_ROOM_CHAT_DIRECTIVE)));
       if (input.statusCardsEnabled) lines.push(...standing("status_cards", "Status Cards:", companyPages(STATUS_CARDS_CHAT_DIRECTIVE)));
-      if (input.casesEnabled) lines.push(...standing("cases", "Cases:", companyPages(CASES_CHAT_DIRECTIVE)));
       if (input.responsibilitiesEnabled !== undefined) {
         lines.push(...standing("responsibilities", "Areas and responsibilities:", input.responsibilitiesEnabled ? companyPages(RESPONSIBILITIES_CHAT_DIRECTIVE) : RESPONSIBILITIES_OFF_CHAT_DIRECTIVE));
       }
