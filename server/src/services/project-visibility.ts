@@ -161,6 +161,42 @@ export async function resolveProjectVisibility(
   });
 }
 
+/** The subset of `Express.Request["actor"]` / `AuthorizationActor` a list gate reads. */
+export type ListVisibilityActor = {
+  type: "board" | "agent" | "none";
+  userId?: string | null;
+  source?: string | null;
+  isInstanceAdmin?: boolean;
+};
+
+/**
+ * The project visibility a company-wide list must apply in SQL, or
+ * `undefined` when nothing narrows it. Mirrors who `decideProjectVisibility`
+ * gates: only board users, and never the local implicit board, instance
+ * admins or (unless `includeCloudTenant`) cloud tenant members. Only `enforce`
+ * narrows a list; `shadow` must not change what a list returns, and `off`
+ * makes no query. Routes reach this through `issueListProjectVisibility`;
+ * services that only hold an `AuthorizationActor` call it directly.
+ */
+export async function listProjectVisibilityForActor(
+  db: Db,
+  actor: ListVisibilityActor,
+  companyId: string,
+  options: { includeCloudTenant?: boolean } = {},
+): Promise<ProjectVisibilityResolution | undefined> {
+  if (projectAccessMode() !== "enforce") return undefined;
+  if (actor.type !== "board" || !actor.userId) return undefined;
+  if (actor.source === "local_implicit") return undefined;
+  if (actor.source === "cloud_tenant" && !options.includeCloudTenant) return undefined;
+  if (actor.isInstanceAdmin) return undefined;
+  const resolution = await resolveProjectVisibility(db, {
+    companyId,
+    principalType: "user",
+    principalId: actor.userId,
+  });
+  return resolution.kind === "unrestricted" ? undefined : resolution;
+}
+
 /** SQL predicate for a nullable `project_id` column (issues, routines, pipelines, cases, ...). */
 export function projectColumnPredicate(
   resolution: ProjectVisibilityResolution,

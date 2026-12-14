@@ -16,6 +16,7 @@ import {
   type SpeedBudgetBreach,
   type SpeedBudgetStart,
 } from "./native-speed-budgets.js";
+import { noteRunStartupStep } from "../run-startup-stage.js";
 
 export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
 export const NATIVE_RUN_TRACE_SCHEMA_VERSION = 3;
@@ -189,6 +190,7 @@ export interface NativeRunSpanScope {
 }
 
 type NativeRunTraceSink = (event: AdapterRuntimeEvent) => Promise<void>;
+type NativeRunTraceBatchSink = (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
 
 type SpanHandle = ReturnType<StartupTraceContextHandle["tracer"]["startSpan"]>;
 
@@ -210,6 +212,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "adapter",
   "anchor",
   "bytesTransferred",
+  "check",
   "inputBytes", "toolSchemaBytes", "toolCount", "contextReused", "tokenDataAvailable",
   "connectionOwner",
   "driver",
@@ -228,6 +231,11 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "strategy",
   "target",
 ]);
+
+export function nativeRunFailureCheck(error: unknown): string | undefined {
+  const check = (error as { failureCheck?: unknown } | null)?.failureCheck;
+  return typeof check === "string" && /^[A-Za-z0-9_.:,@/-]{1,120}$/.test(check) ? check : undefined;
+}
 
 function finiteMs(value: number): number {
   return Number.isFinite(value) ? Math.max(0, value) : 0;
@@ -269,6 +277,7 @@ export function createNativeRunTrace(input: {
   runId: string;
   startedAtMs?: number;
   onEvent?: NativeRunTraceSink;
+  onEventBatch?: NativeRunTraceBatchSink;
   traceContext?: StartupTraceContextHandle;
   /** Called once when the trace finishes. */
   onFinish?: () => void;
@@ -411,38 +420,59 @@ export function createNativeRunTrace(input: {
     }
   };
 
-  const emitCompletedSpanEvent = async (
+  const buildCompletedSpanEvent = (
     span: NativeRunHistoricalSpan,
-  ): Promise<void> => {
+  ): AdapterRuntimeEvent => {
     const startedAtMs = finiteMs(span.startedAtMs);
     const endedAtMs = Math.max(startedAtMs, finiteMs(span.endedAtMs));
     const durationMs = endedAtMs - startedAtMs;
     const outcome = span.outcome ?? "ok";
     const attributes = safeAttributes(span.attributes);
+    return {
+      eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
+      stream: "system",
+      level: outcome === "failed" ? "warn" : "info",
+      message: `runner span: ${span.name} (${durationMs.toFixed(1)}ms)`,
+      payload: {
+        schema: "paperclip.run-performance-span.v1",
+        traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
+        span: span.name,
+        parentSpan: span.parentName ?? "task.provider_session",
+        startOffsetMs: startedAtMs - traceStartedAtMs,
+        durationMs,
+        outcome,
+        ...attributes,
+        wallStartedAtMs: startedAtMs,
+      },
+    };
+  };
+
+  const emitCompletedSpanEvent = async (
+    span: NativeRunHistoricalSpan,
+  ): Promise<void> => {
     try {
-      await input.onEvent?.({
-        eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
-        stream: "system",
-        level: outcome === "failed" ? "warn" : "info",
-        message: `runner span: ${span.name} (${durationMs.toFixed(1)}ms)`,
-        payload: {
-          // Keep the persisted schema identifier stable; traceSchemaVersion
-          // describes the OTel hierarchy independently of the run-log shape.
-          schema: "paperclip.run-performance-span.v1",
-          traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
-          span: span.name,
-          parentSpan: span.parentName ?? "task.provider_session",
-          startOffsetMs: startedAtMs - traceStartedAtMs,
-          durationMs,
-          outcome,
-          ...attributes,
-          // The span's own start time. The row can be written late (deferred
-          // diagnostics), so readers must not infer the start from its write time.
-          wallStartedAtMs: startedAtMs,
-        },
-      });
+      await input.onEvent?.(buildCompletedSpanEvent(span));
     } catch {
-      // A diagnostic sink failure must not fail the task.
+    }
+  };
+
+  const emitCompletedSpanEvents = async (
+    spans: readonly NativeRunHistoricalSpan[],
+  ): Promise<void> => {
+    if (spans.length === 0) return;
+    if (spans.length === 1) {
+      await emitCompletedSpanEvent(spans[0]!);
+      return;
+    }
+    if (input.onEventBatch) {
+      try {
+        await input.onEventBatch(spans.map(buildCompletedSpanEvent));
+      } catch {
+      }
+      return;
+    }
+    for (const span of spans) {
+      await emitCompletedSpanEvent(span);
     }
   };
 
@@ -457,6 +487,7 @@ export function createNativeRunTrace(input: {
     } = {},
   ): NativeRunSpanScope => {
     const startedAtMs = finiteMs(options.startedAtMs ?? Date.now());
+    try { noteRunStartupStep(input.runId, name); } catch { /* Status display never fails the trace. */ }
     if (name === PROVIDER_SESSION_LOAD_SPAN) {
       providerLoadStartsMs.push(startedAtMs);
       // The measurement can arrive before its provider span is recorded; judge now.
@@ -531,6 +562,8 @@ export function createNativeRunTrace(input: {
       endedAtMs?: number;
       outcome?: NativeRunSpanOutcome;
       attributes?: Record<string, string | number | boolean>;
+      /** Write the run-log row after the caller continues; `finish` settles it. */
+      deferRunLog?: boolean;
     } = {},
   ): Promise<void> => {
     const state = scopeState(scope);
@@ -550,14 +583,18 @@ export function createNativeRunTrace(input: {
     });
     if (outcome === "failed") { try { state.span.setStatus({ code: 2 }); } catch {} }
     try { state.span.end(endedAtMs); } catch {}
-    if (state.persistRunLog) await emitCompletedSpanEvent({
-      name: state.name,
-      parentName: state.parentName,
-      startedAtMs: state.startedAtMs,
-      endedAtMs,
-      outcome,
-      attributes: state.attributes,
-    });
+    if (state.persistRunLog) {
+      const completed: NativeRunHistoricalSpan = {
+        name: state.name,
+        parentName: state.parentName,
+        startedAtMs: state.startedAtMs,
+        endedAtMs,
+        outcome,
+        attributes: state.attributes,
+      };
+      if (options.deferRunLog) deferRunLogRow(completed);
+      else await emitCompletedSpanEvent(completed);
+    }
     checkSpanBudget(state.name, state.startedAtMs, endedAtMs);
   };
 
@@ -596,7 +633,7 @@ export function createNativeRunTrace(input: {
     );
   };
 
-  const record = async (span: NativeRunHistoricalSpan, options: { persistRunLog?: boolean } = {}): Promise<void> => {
+  const record = async (span: NativeRunHistoricalSpan, options: { persistRunLog?: boolean; deferRunLog?: boolean } = {}): Promise<void> => {
     const scope = start(span.name, {
       parentName: span.parentName,
       startedAtMs: span.startedAtMs,
@@ -606,6 +643,7 @@ export function createNativeRunTrace(input: {
     await end(scope, {
       endedAtMs: span.endedAtMs,
       outcome: span.outcome,
+      deferRunLog: options.deferRunLog,
     });
   };
 
@@ -623,6 +661,8 @@ export function createNativeRunTrace(input: {
       return await run(scope, fn);
     } catch (error) {
       outcome = "failed";
+      const check = nativeRunFailureCheck(error);
+      if (check) annotate(scope, { check });
       throw error;
     } finally {
       await end(scope, { outcome });
@@ -648,16 +688,60 @@ export function createNativeRunTrace(input: {
     pendingDiagnostics.add(pending);
   };
 
+  const pendingRunLogSpans: NativeRunHistoricalSpan[] = [];
+  let runLogRows: Promise<void> = Promise.resolve();
+  let scheduledRunLogFlush: ReturnType<typeof setImmediate> | null = null;
+  let flushDeferredPromise: Promise<void> | null = null;
+  let resolveFlushDeferred: (() => void) | null = null;
+
+  const drainRunLogSpans = (): void => {
+    if (scheduledRunLogFlush !== null) {
+      clearImmediate(scheduledRunLogFlush);
+      scheduledRunLogFlush = null;
+    }
+    const resolveWaiter = resolveFlushDeferred;
+    flushDeferredPromise = null;
+    resolveFlushDeferred = null;
+    if (pendingRunLogSpans.length === 0) {
+      resolveWaiter?.();
+      return;
+    }
+    const batch = pendingRunLogSpans.splice(0);
+    const written = runLogRows.then(() => emitCompletedSpanEvents(batch));
+    runLogRows = written;
+    defer(() => written);
+    void written.finally(() => resolveWaiter?.());
+  };
+
+  const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
+    if (ended) return;
+    pendingRunLogSpans.push(span);
+    if (scheduledRunLogFlush === null) {
+      if (!flushDeferredPromise) {
+        flushDeferredPromise = new Promise<void>((resolve) => {
+          resolveFlushDeferred = resolve;
+        });
+        const waiter = flushDeferredPromise;
+        defer(() => waiter);
+      }
+      scheduledRunLogFlush = setImmediate(drainRunLogSpans);
+    }
+  };
+
   const finish = async (outcome: NativeRunSpanOutcome): Promise<void> => {
     if (ended) return;
     try { input.onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
-    // Settled diagnostics can defer more (a budget breach after a deferred
-    // measurement), so drain until none remain. Judge restart recovery after
-    // the first drain, so a deferred provider span is counted, then drain its
-    // breach report.
-    while (pendingDiagnostics.size > 0) await Promise.all([...pendingDiagnostics]);
+    drainRunLogSpans();
+    while (pendingDiagnostics.size > 0) {
+      await Promise.all([...pendingDiagnostics]);
+      drainRunLogSpans();
+    }
     judgeRestartRecovery();
-    while (pendingDiagnostics.size > 0) await Promise.all([...pendingDiagnostics]);
+    drainRunLogSpans();
+    while (pendingDiagnostics.size > 0) {
+      await Promise.all([...pendingDiagnostics]);
+      drainRunLogSpans();
+    }
     if (ended) return;
     ended = true;
     const endedAtMs = Date.now();
@@ -770,9 +854,9 @@ export async function recordNativeProviderPerformanceSpans(trace: NativeRunTrace
   } catch { /* Diagnostics cannot replace the work's result. */ }
 }
 
-/** One local runner startup sub-step measured by the runner transport. */
+/** One runner startup sub-step measured by the runner transport. */
 export interface NativeRunnerStartupStep {
-  name: "runner.runtime.stage" | "runner.process.launch" | "provider.session.load";
+  name: "runner.control_plane.open" | "runner.runtime.stage" | "runner.process.launch" | "provider.session.load";
   mode: "bootstrap" | "resume";
   startedAtMs: number;
   endedAtMs: number;
@@ -785,14 +869,22 @@ export interface NativeRunnerStartupStep {
  * Telemetry. Detached: the run-log write never delays `turn.start`; the
  * trace settles it at finish.
  */
-export function recordNativeRunnerStartupStep(trace: NativeRunTrace | undefined, step: NativeRunnerStartupStep): void {
+export function recordNativeRunnerStartupStep(
+  trace: NativeRunTrace | undefined,
+  step: NativeRunnerStartupStep,
+  target: "local" | "remote" = "local",
+): void {
+  const name = target === "local" ? step.name
+    : step.name === "runner.runtime.stage" ? "runner.launch.prepare"
+      : step.name === "runner.control_plane.open" ? step.name : null;
+  if (!name) return;
   trace?.defer(() => trace.record({
-    name: step.name,
+    name,
     parentName: "runner.session.startup",
     startedAtMs: step.startedAtMs,
     endedAtMs: step.endedAtMs,
     outcome: step.outcome,
-    attributes: { mode: step.mode, target: "local" },
+    attributes: { mode: step.mode, target },
   }));
 }
 

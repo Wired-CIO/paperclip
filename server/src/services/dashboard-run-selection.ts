@@ -6,6 +6,11 @@ import { agentVisibilityPredicate, type ProjectVisibilityResolution } from "./pr
 const MAX_CANDIDATES_PER_POOL = 1_000;
 const ACTIVE_STATUSES = ["queued", "running"];
 
+/** Task identity for a card: bound issue, then native issue, then context issue, then task id. */
+function dashboardTaskIssueId() {
+  return sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`;
+}
+
 /** Select recent dashboard cards without ranking the company's full run history. */
 export async function selectDashboardRunIds(
   db: Db,
@@ -23,7 +28,7 @@ export async function selectDashboardRunIds(
     id: heartbeatRuns.id,
     status: heartbeatRuns.status,
     createdAt: heartbeatRuns.createdAt,
-    issueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+    issueId: dashboardTaskIssueId(),
   };
   const [activeRuns, recentRuns] = await Promise.all([
     db.select(columns)

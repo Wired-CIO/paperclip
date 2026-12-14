@@ -16,6 +16,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import {
+  ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX,
   attachmentArtifactWorkProductMetadataSchema,
   COMPANY_ARTIFACTS_MAX_LIMIT,
   companyArtifactsQuerySchema,
@@ -300,7 +301,10 @@ function buildArtifactGroups(input: {
       groupBy: input.groupBy,
       issue: groupIssue,
     });
-    if (!existing) groups.set(groupId, group);
+    if (!existing) {
+      group.updatedAt = artifact.updatedAt;
+      groups.set(groupId, group);
+    }
 
     group.count += 1;
     if (!group.mediaKinds.includes(artifact.mediaKind)) {
@@ -326,7 +330,14 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
     list: async (
       companyId: string,
       rawQuery: Partial<CompanyArtifactsQuery> = {},
-      options: { issueConditions?: SQL[]; userId?: string } = {},
+      /** `readCondition` limits artifacts and group tasks to tasks the caller can read. */
+      options: {
+        issueConditions?: SQL[];
+        readCondition?: SQL;
+        userId?: string;
+        /** Leave out the `artifact-review-*` documents materialized to review a work product (the work product is listed). */
+        excludeArtifactReviewDocuments?: boolean;
+      } = {},
     ): Promise<CompanyArtifactsResponse> => {
       const query = companyArtifactsQuerySchema.parse(rawQuery);
       const cursor = decodeCursor(query.cursor);
@@ -349,6 +360,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         isNull(issues.hiddenAt),
         isNull(issues.harnessKind),
         ...(options.issueConditions ?? []),
+        ...(options.readCondition ? [options.readCondition] : []),
       ];
       const artifacts: CompanyArtifact[] = [];
       const artifactSortDates = new Map<string, string>();
@@ -372,6 +384,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
               notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
             ]),
+          ...(options.excludeArtifactReviewDocuments
+            ? [sql`${issueDocuments.key} not like ${`${ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX}%`}`]
+            : []),
         ];
         const documentSortDate = query.starred
           ? sql<Date>`${documentMemberships.starredAt}`
@@ -747,8 +762,11 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
 
       const issueSeedIds = new Set(artifacts.map((artifact) => artifact.issue.id));
       if (query.groupIssueId) issueSeedIds.add(query.groupIssueId);
-      // Only caller-supplied conditions: a hidden ancestor must not become a group title.
-      const issueRows = await loadIssueGroupingRows(db, companyId, issueSeedIds, options.issueConditions);
+      // Hidden ancestors must not become group titles: apply the fork's project visibility and upstream's read condition.
+      const issueRows = await loadIssueGroupingRows(db, companyId, issueSeedIds, [
+        ...(options.issueConditions ?? []),
+        ...(options.readCondition ? [options.readCondition] : []),
+      ]);
       const groups = buildArtifactGroups({
         artifacts: sorted,
         companyPrefix: company.issuePrefix,

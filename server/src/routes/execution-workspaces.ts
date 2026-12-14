@@ -16,6 +16,7 @@ import {
   reconcileExecutionWorkspaceBranchSchema,
   updateExecutionWorkspaceSchema,
   workspaceOverviewQuerySchema,
+  executionWorkspaceSummaryIdsQuerySchema,
   executionWorkspaceSummaryPageQuerySchema,
   workspaceRuntimeControlTargetSchema,
 } from "@paperclipai/shared";
@@ -156,7 +157,17 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     if (!(await assertExecutionWorkspaceReadAllowed(req, res, companyId))) return;
+    let ids: string[] | undefined;
+    if (req.query.ids !== undefined) {
+      const parsedIds = executionWorkspaceSummaryIdsQuerySchema.safeParse(req.query.ids);
+      if (!parsedIds.success) {
+        res.status(422).json({ error: "Invalid workspace ids", details: parsedIds.error.flatten() });
+        return;
+      }
+      ids = parsedIds.data;
+    }
     const filters = {
+      ids,
       readCondition: await workspaceListReadCondition(req, companyId),
       projectId: req.query.projectId as string | undefined,
       projectWorkspaceId: req.query.projectWorkspaceId as string | undefined,
@@ -651,7 +662,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               : null,
             agent: {
               id: actor.agentId ?? null,
-              name: actor.actorType === "user" ? "Board" : "Agent",
+              name: actor.actorType === "user" ? "User" : "Agent",
               companyId: existing.companyId,
             },
             recorder,
@@ -668,7 +679,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
           return await runWorkspaceJobForControl({
             actor: {
               id: actor.agentId ?? null,
-              name: actor.actorType === "user" ? "Board" : "Agent",
+              name: actor.actorType === "user" ? "User" : "Agent",
               companyId: existing.companyId,
             },
             issue: existing.sourceIssueId
@@ -900,7 +911,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                 db,
                 actor: {
                   id: actor.agentId ?? null,
-                  name: actor.actorType === "user" ? "Board" : "Agent",
+                  name: actor.actorType === "user" ? "User" : "Agent",
                   companyId: existing.companyId,
                 },
                 issue: existing.sourceIssueId
@@ -958,7 +969,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               db,
               actor: {
                 id: actor.agentId ?? null,
-                name: actor.actorType === "user" ? "Board" : "Agent",
+                name: actor.actorType === "user" ? "User" : "Agent",
                 companyId: existing.companyId,
               },
               issue: existing.sourceIssueId

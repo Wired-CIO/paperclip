@@ -35,7 +35,10 @@ export function IssueScheduledRetryCard({
 
   // Workspace contention is a transient wait with nothing for the user to do.
   // The composer strip and properties row carry the quiet status instead.
-  if (scheduledRetry.scheduledRetryReason === "workspace_busy") return null;
+  if (scheduledRetry.scheduledRetryReason === "workspace_busy"
+    || scheduledRetry.scheduledRetryReason === "environment_provider_wait"
+    || scheduledRetry.scheduledRetryReason === "runtime_update_wait"
+    || scheduledRetry.scheduledRetryReason === "runner_revision_wait") return null;
 
   const continuation = isContinuationReason(scheduledRetry.scheduledRetryReason);
   const dueAtIso = scheduledRetry.scheduledRetryAt
@@ -159,7 +162,8 @@ export function IssueScheduledRetryCard({
                 ? retryNow.data?.outcome === "already_promoted"
                   ? "Already promoted — run starting"
                   : "Promoted — run starting"
-                : retryNow.data?.outcome === "waiting" && retryNow.data.scheduledRetry?.runId === scheduledRetry.runId
+                : (retryNow.data?.outcome === "waiting" && retryNow.data.scheduledRetry?.runId === scheduledRetry.runId)
+                    || retryNow.data?.outcome === "no_scheduled_retry"
                   ? retryNow.data.message
                   : helperIdle}
           </span>

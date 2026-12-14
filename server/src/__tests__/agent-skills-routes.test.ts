@@ -179,9 +179,17 @@ function registerModuleMocks() {
 }
 
 function createDb(requireBoardApprovalForNewAgents = false) {
+  const emptyJoinChain = (): { innerJoin: ReturnType<typeof vi.fn>; where: ReturnType<typeof vi.fn> } => {
+    const chain = {
+      innerJoin: vi.fn(() => chain),
+      where: vi.fn(async () => []),
+    };
+    return chain;
+  };
   return {
     select: vi.fn(() => ({
       from: vi.fn(() => ({
+        innerJoin: vi.fn(() => emptyJoinChain()),
         where: vi.fn(async () => [
           {
             id: "company-1",
@@ -967,7 +975,7 @@ describe("agent skill routes", () => {
           }),
         }),
       }),
-      { runnerResolved: true, aiConnectionInstall: undefined, createdByUserId: "local-board", responsibleUserId: "local-board", claudeLogin: { storedSessionId: null, ownerUserId: "local-board", applyExistingWithoutClaim: false } },
+      { runnerResolved: true, aiConnectionInstall: undefined, createdByAgentId: null, interactionTexts: [expect.any(String)], createdByUserId: "local-board", responsibleUserId: "local-board", claudeLogin: { storedSessionId: null, ownerUserId: "local-board", applyExistingWithoutClaim: false } },
     );
     expect(mockTrackAgentCreated).toHaveBeenCalledWith(
       expect.anything(),
@@ -1019,7 +1027,7 @@ describe("agent skill routes", () => {
       expect.objectContaining({
         role: "security",
       }),
-      { runnerResolved: true, aiConnectionInstall: undefined, createdByUserId: "local-board", responsibleUserId: "local-board", claudeLogin: { storedSessionId: null, ownerUserId: "local-board", applyExistingWithoutClaim: false } },
+      { runnerResolved: true, aiConnectionInstall: undefined, createdByAgentId: null, interactionTexts: [expect.any(String)], createdByUserId: "local-board", responsibleUserId: "local-board", claudeLogin: { storedSessionId: null, ownerUserId: "local-board", applyExistingWithoutClaim: false } },
     );
     expect(mockTrackAgentCreated).toHaveBeenCalledWith(
       expect.anything(),
@@ -1473,6 +1481,8 @@ describe("agent skill routes", () => {
       {
         runnerResolved: true,
         aiConnectionInstall: undefined,
+        createdByAgentId: null,
+        interactionTexts: [expect.any(String)],
         createdByUserId: "local-board", responsibleUserId: "local-board",
         claudeLogin: {
           storedSessionId: null,

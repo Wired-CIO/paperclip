@@ -1,12 +1,18 @@
 import { randomBytes } from "node:crypto";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { redactObservabilityDiagnostic } from "../agent-observability.js";
+import type { OpenCodeToolStop } from "./stopped-tool-result.js";
 
 type Attributes = Record<string, string | number | boolean>;
-interface Span { id: string; name: string; start: number; end: number; failed: boolean; attributes: Attributes }
+interface Span {
+  id: string; name: string; start: number; end: number; failed: boolean; attributes: Attributes;
+  settled?: boolean;
+  cancelled?: boolean;
+}
 interface Turn {
   runId: string; turnId: string; traceId: string; root: Span;
-  tools: Map<string, Span>; usage: Map<string, Span>; truncated: boolean;
+  tools: Map<string, Span>; usage: Map<string, Span>; stopReceipts: Set<string>; truncated: boolean;
+  receipt?: { span: Span; overflow: boolean };
 }
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -35,9 +41,47 @@ function argumentDiagnostics(value: unknown): string {
     ].filter(key => Object.hasOwn(fields, key)).map(key => [key, type(fields[key])])),
   });
 }
+
+function isConfirmedReceipt(value: unknown): boolean {
+  const result = record(value);
+  if (result.type !== "inputText") return result.paperclipRetainToolReceipt === true;
+  if (typeof result.text !== "string" || Buffer.byteLength(result.text) > 64 * 1024 ||
+    !result.text.includes('"paperclipRetainToolReceipt"')) return false;
+  try { return record(JSON.parse(result.text)).paperclipRetainToolReceipt === true; }
+  catch { return false; }
+}
 function outputText(value: unknown): string {
   if (typeof value === "string") return value;
   try { return JSON.stringify(value) ?? ""; } catch { return ""; }
+}
+
+function requestText(value: unknown): { text: string; omittedHistory: boolean } {
+  const fallback = { text: typeof value === "string" ? value : "", omittedHistory: false };
+  let envelope: Record<string, unknown>;
+  try { envelope = record(JSON.parse(fallback.text)); } catch { return fallback; }
+  if (envelope.schema === "paperclip.native-continuation.v1" && typeof envelope.events === "string") {
+    const steered = Array.isArray(envelope.steeredMessages) ? envelope.steeredMessages.filter((text): text is string => typeof text === "string") : [];
+    return { text: [...steered, envelope.events].join("\n\n"), omittedHistory: false };
+  }
+  if (!["paperclip.native-model-envelope.v1", "paperclip.native-model-envelope.v2", "paperclip.native-model-envelope.v3"].includes(String(envelope.schema))) return fallback;
+  const task = record(envelope.task);
+  if (typeof task.prompt !== "string") return fallback;
+  let prompt = task.prompt, omittedHistory = false;
+  if (prompt.startsWith("## Fresh session handoff\n")) {
+    const boundary = prompt.indexOf("\n\n");
+    if (boundary !== -1) {
+      const history = prompt.slice(0, boundary);
+      try {
+        const packet = record(JSON.parse(history.slice(history.lastIndexOf("\n") + 1)));
+        if (packet.schema === "paperclip.native-session-handoff.v1" && Array.isArray(packet.entries)) {
+          prompt = prompt.slice(boundary + 2);
+          omittedHistory = true;
+        }
+      } catch {}
+    }
+  }
+  const identity = [task.identifier, task.title].filter((text): text is string => typeof text === "string").join(" — ");
+  return { text: [identity, prompt].filter(Boolean).join("\n\n"), omittedHistory };
 }
 
 /** A controller opt-in, not OpenCode's raw OTLP. Projected PRP events never include reasoning or raw provider payloads. */
@@ -84,11 +128,14 @@ export function createOpenCodeCompanyObservability(input: {
     turn.root.end = Math.max(turn.root.start, time);
     turn.root.failed = failed;
     turn.root.attributes["paperclip.observability.truncated"] = turn.truncated;
-    const spans = [turn.root, ...turn.tools.values(), ...turn.usage.values()].map(span => ({
+    const tools = [...turn.tools.values()];
+    if (turn.receipt?.overflow) tools[maxRows - 1] = turn.receipt.span;
+    const spans = [turn.root, ...tools, ...turn.usage.values()].map(span => ({
       traceId: turn.traceId, spanId: span.id, ...(span !== turn.root ? { parentSpanId: turn.root.id } : {}),
       name: span.name, kind: 0, startTimeUnixNano: String(BigInt(Math.trunc(span.start)) * 1_000_000n),
       endTimeUnixNano: String(BigInt(Math.trunc(Math.max(span.start, span.end))) * 1_000_000n),
-      status: { code: span.failed ? 2 : 1 }, attributes: attributes({ ...resource, ...span.attributes,
+      status: { code: span.cancelled ? 0 : span.failed ? 2 : 1 }, attributes: attributes({ ...resource, ...span.attributes,
+        ...(span.cancelled ? { "paperclip.tool.outcome": "cancelled" } : {}),
         "paperclip.run.id": turn.runId, "paperclip.turn.id": turn.turnId }),
     }));
     // One bounded request per terminal turn, no idle worker, retries or durable secret-bearing queue.
@@ -126,7 +173,7 @@ export function createOpenCodeCompanyObservability(input: {
     void job.finally(() => pending.delete(job));
   };
   return {
-    observe(event: PrpEvent) {
+    observe(event: PrpEvent, stop?: OpenCodeToolStop) {
       if (closed) return;
       const time = Date.parse(event.emittedAt);
       if (!Number.isFinite(time)) return;
@@ -134,8 +181,13 @@ export function createOpenCodeCompanyObservability(input: {
         if (current) finish(true, time);
         current = { runId: event.runId, turnId: event.turnId, traceId: randomBytes(16).toString("hex"),
           root: makeSpan("paperclip.opencode.turn", time, { "gen_ai.operation.name": "invoke_agent", "gen_ai.request.model": input.model }),
-          tools: new Map(), usage: new Map(), truncated: false };
-        if (capture("OTEL_LOG_USER_PROMPTS")) current.root.attributes["braintrust.input"] = clean(record(event.payload).text);
+          tools: new Map(), usage: new Map(), stopReceipts: new Set(), truncated: false };
+        if (capture("OTEL_LOG_USER_PROMPTS")) {
+          const request = requestText(record(event.payload).text);
+          current.root.attributes["braintrust.input"] = clean(request.text);
+          current.truncated ||= request.omittedHistory;
+          current.root.attributes["paperclip.observability.input.events"] = `/api/heartbeat-runs/${encodeURIComponent(event.runId)}/events`;
+        }
       }
       const turn = current;
       if (!turn || event.runId !== turn.runId || event.turnId !== turn.turnId) return;
@@ -147,17 +199,41 @@ export function createOpenCodeCompanyObservability(input: {
       const item = record(payload.item);
       const canonicalTool = event.eventType.startsWith("tool.execution.");
       if ((dynamic || canonicalTool) && event.itemId && capture("OTEL_LOG_TOOL_DETAILS")) {
+        if (dynamic && stop?.source === "dispatch" && stop.receipt && turn.stopReceipts.size < maxRows)
+          turn.stopReceipts.add(stop.receipt);
         const key = `${dynamic ? "dispatch" : "native"}:${event.itemId}`;
         let span = turn.tools.get(key);
-        if (!span && turn.tools.size < maxRows) {
-          const name = clean(dynamic ? item.name : payload.name, 128);
-          span = makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, time, {
-            "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
-            "paperclip.tool.source": dynamic ? "dispatch" : "provider" });
-          turn.tools.set(key, span);
+        const confirmedReceipt = dynamic && event.eventType === "item.completed" && stop?.source !== "dispatch" &&
+          item.name === "paperclip_call_assigned_tool" && item.is_error !== true && isConfirmedReceipt(item.result);
+        if (!span) {
+          const atCapacity = turn.tools.size >= maxRows;
+          if (!atCapacity || (confirmedReceipt && !turn.receipt)) {
+            const name = clean(dynamic ? item.name : payload.name, 128);
+            span = makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, time, {
+              "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
+              "paperclip.tool.source": dynamic ? "dispatch" : "provider" });
+            if (atCapacity) {
+              // Keep one confirmed receipt for the final slot. Earlier tool
+              // activity stays in the collector and ordinary turns use all 64.
+              turn.receipt = { span, overflow: true };
+              turn.truncated = true;
+            } else turn.tools.set(key, span);
+          }
         }
         if (span) {
-          span.end = time; span.failed = dynamic ? item.is_error === true : payload.status === "failed";
+          if (confirmedReceipt && turn.tools.has(key)) turn.receipt = { span, overflow: false };
+          span.end = time;
+          const settled = event.eventType === "item.completed" || event.eventType === "tool.execution.completed";
+          if (settled) {
+            span.settled = true;
+            span.failed = dynamic ? item.is_error === true : payload.status === "failed";
+          }
+          if (dynamic && stop?.source === "dispatch") {
+            span.cancelled = true;
+          } else if (!dynamic && settled && !span.cancelled) {
+            const stoppedDispatch = stop?.source === "provider" && turn.stopReceipts.delete(stop.receipt);
+            span.cancelled = stoppedDispatch || payload.status === "cancelled" || payload.status === "interrupted";
+          }
           if (capture("OTEL_LOG_TOOL_CONTENT")) {
             if (dynamic && event.eventType === "item.started") {
               span.attributes["braintrust.input"] = argumentDiagnostics(item.arguments);
@@ -179,6 +255,13 @@ export function createOpenCodeCompanyObservability(input: {
           const previous = turn.usage.get(key);
           turn.usage.set(key, { ...makeSpan("opencode.model.usage", previous?.start ?? time, values), id: previous?.id ?? id(), end: time });
         } else turn.truncated = true;
+      }
+      if (event.eventType === "turn.cancelled" || event.eventType === "turn.interrupted") {
+        for (const span of turn.tools.values()) {
+          if (span.settled) continue;
+          span.cancelled = true;
+          span.end = time;
+        }
       }
       if (["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"].includes(event.eventType)) finish(event.eventType !== "turn.completed", time);
     },

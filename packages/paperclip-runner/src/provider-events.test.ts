@@ -593,6 +593,26 @@ describe("provider-neutral events", () => {
     expect(event.payload.complete).toBe(false);
   });
 
+  it("maps an ACPX 0.22 plan status event, including a cleared plan, to a plan update", () => {
+    const [updated] = canonicalProviderEventsFromAcpxRuntimeEvent(
+      { type: "status", tag: "plan", text: "plan", entries: [
+        { content: "Inspect", status: "completed", priority: "high" },
+        { content: "Verify", status: "pending", priority: "low" },
+      ] } as never,
+      "fallback",
+      "turn-acp",
+    );
+    expect(updated).toMatchObject({ eventType: "plan.updated", itemId: "turn-acp", payload: { planId: "turn-acp", complete: false } });
+    expect((updated!.payload as { steps: unknown[] }).steps).toHaveLength(2);
+    const [cleared] = canonicalProviderEventsFromAcpxRuntimeEvent(
+      { type: "status", tag: "plan", text: "plan", entries: [] } as never,
+      "fallback",
+      "turn-acp",
+    );
+    expect(cleared).toMatchObject({ eventType: "plan.updated", payload: { planId: "turn-acp" } });
+    expect((cleared!.payload as { steps: unknown[] }).steps).toEqual([]);
+  });
+
   it("preserves every structured ACPX plan entry in a stable turn snapshot", () => {
     const event = canonicalProviderEventsFromAcpxRuntimeEvent(
       {
@@ -1153,7 +1173,7 @@ describe("provider-neutral events", () => {
     });
   });
 
-  it("recovers an interrupted OpenCode function label and error from its structured call id", () => {
+  it.each([true, false])("preserves explicit OpenCode interruption metadata (%s) and the provider message", (interrupted) => {
     const event = canonicalProviderEventsFromOpenCodePart({
       id: "prt_interrupted",
       type: "tool",
@@ -1163,14 +1183,14 @@ describe("provider-neutral events", () => {
         status: "error",
         input: {},
         error: "Tool execution aborted",
-        metadata: { interrupted: true },
+        metadata: { interrupted },
       },
     })[0]!;
     expect(event).toMatchObject({
       eventType: "tool.execution.completed",
       payload: {
         name: "todowrite",
-        status: "failed",
+        status: interrupted ? "interrupted" : "failed",
         output: "Tool execution aborted",
         outputBytes: 22,
       },

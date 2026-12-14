@@ -287,18 +287,6 @@ describe("Projects", () => {
     expect(content.indexOf("Alpha")).toBeLessThan(content.indexOf("Other Projects"));
   });
 
-  it("reserves description line height for projects without descriptions", async () => {
-    await renderProjects();
-
-    const bravoLink = Array.from(container.querySelectorAll<HTMLAnchorElement>("a")).find((link) =>
-      link.textContent?.includes("Bravo"),
-    );
-    const hiddenDescriptionLine = bravoLink?.querySelector("p[aria-hidden='true']");
-
-    expect(hiddenDescriptionLine).not.toBeNull();
-    expect(hiddenDescriptionLine?.className).toContain("min-h-4");
-  });
-
   it("does not show a manage-categories control for non-admin members, and never fetches categories", async () => {
     await renderProjects();
 

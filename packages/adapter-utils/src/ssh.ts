@@ -4,8 +4,10 @@ import { constants as fsConstants, createReadStream, createWriteStream, promises
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { Transform } from "node:stream";
+import { pipeline, Transform } from "node:stream";
+import { createGzip } from "node:zlib";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
+import { MAX_SANDBOX_SYNC_TIMEOUT_MS, type SandboxSyncOperation, type SandboxSyncResult } from "./sandbox-managed-runtime.js";
 import {
   createUnrelatedHistoryGraftCommit,
   GIT_SYNC_COMMIT_IDENTITY_ARGS,
@@ -17,6 +19,7 @@ import {
 } from "./git-workspace-sync.js";
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
+
 import { mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 import {
   createRuntimeProgressReporter,
@@ -25,7 +28,12 @@ import {
   type RuntimeProgressSink,
 } from "./runtime-progress.js";
 
+const SSH_STDIN_COMMAND = "IFS= read -r paperclip_ssh_command_b64 || exit 125; paperclip_ssh_command=$(printf '%s' \"$paperclip_ssh_command_b64\" | base64 -d) || exit 125; unset paperclip_ssh_command_b64; eval \"$paperclip_ssh_command\"";
+
 export interface SshConnectionConfig {
+  useHostAuth?: boolean;
+  tailscaleSocket?: string;
+  tailscaleIdentity?: string;
   host: string;
   port: number;
   username: string;
@@ -48,6 +56,7 @@ export function createSshCommandManagedRuntimeRunner(input: {
   spec: SshRemoteExecutionSpec;
   defaultCwd?: string | null;
   maxBufferBytes?: number | null;
+  fileSync?: boolean;
 }): CommandManagedRuntimeRunner {
   const defaultCwd = input.defaultCwd?.trim() || input.spec.remoteCwd;
   const maxBufferBytes =
@@ -56,6 +65,10 @@ export function createSshCommandManagedRuntimeRunner(input: {
       : 1024 * 1024;
 
   return {
+    ...(input.fileSync ? {
+      syncIn: (operations, options) => transferSshWorkspaceFiles(input.spec, "in", operations, options?.minimumTimeoutMs),
+      syncOut: (operations, options) => transferSshWorkspaceFiles(input.spec, "out", operations, options?.minimumTimeoutMs),
+    } satisfies Pick<CommandManagedRuntimeRunner, "syncIn" | "syncOut"> : {}),
     execute: async (commandInput): Promise<RunProcessResult> => {
       const startedAt = new Date().toISOString();
       const command = commandInput.command.trim();
@@ -68,14 +81,12 @@ export function createSshCommandManagedRuntimeRunner(input: {
           throw new Error(`Invalid SSH environment variable key: ${key}`);
         }
       }
-      const envPrefix = envEntries.length > 0
-        ? `env ${envEntries.map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} `
-        : "";
-      const commandScript = `exec ${envPrefix}${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`;
+      const commandScript = `exec ${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`;
       const remoteCommand = `cd ${shellQuote(cwd)} && ${commandScript}`;
 
       try {
         const result = await runSshCommand(input.spec, remoteCommand, {
+          env: Object.fromEntries(envEntries),
           stdin: commandInput.stdin,
           timeoutMs: commandInput.timeoutMs,
           maxBuffer: maxBufferBytes,
@@ -119,6 +130,37 @@ export function createSshCommandManagedRuntimeRunner(input: {
       }
     },
   };
+}
+
+async function transferSshWorkspaceFiles(spec: SshRemoteExecutionSpec, direction: "in" | "out",
+  operations: SandboxSyncOperation[], minimumTimeoutMs = 300_000): Promise<SandboxSyncResult> {
+  if (!Number.isFinite(minimumTimeoutMs) || minimumTimeoutMs <= 0) throw new Error("Invalid SSH transfer timeout");
+  const timeoutMs = Math.min(MAX_SANDBOX_SYNC_TIMEOUT_MS, Math.max(300_000, minimumTimeoutMs));
+  for (const operation of operations) {
+    if (operation.postUploadCommands?.length || operation.files.some(file => file.kind !== "file")) {
+      throw new Error("SSH workspace transport supports archive files only");
+    }
+  }
+  const results: SandboxSyncResult["operations"] = [];
+  for (const operation of operations) {
+    let bytesTransferred = 0;
+    for (const file of operation.files) {
+      if (direction === "in") {
+        const source = await fs.lstat(file.sourcePath);
+        if (!source.isFile()) throw new Error("SSH archive source must be a regular file");
+        const temporary = `${file.targetPath}.upload-${randomUUID()}`;
+        await streamLocalFileToSsh({ spec, localFile: file.sourcePath, timeoutMs,
+          remoteScript: `umask 077; trap ${shellQuote(`rm -f ${shellQuote(temporary)}`)} EXIT; cat > ${shellQuote(temporary)} && mv -f ${shellQuote(temporary)} ${shellQuote(file.targetPath)}` });
+        bytesTransferred += source.size;
+      } else {
+        await streamSshToLocalFile({ spec, localFile: file.targetPath, timeoutMs, exclusive: true,
+          remoteScript: `test -f ${shellQuote(file.sourcePath)} && test ! -L ${shellQuote(file.sourcePath)} && cat ${shellQuote(file.sourcePath)}` });
+        bytesTransferred += (await fs.stat(file.targetPath)).size;
+      }
+    }
+    results.push({ operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred });
+  }
+  return { operations: results };
 }
 
 export interface SshEnvLabSupport {
@@ -174,8 +216,16 @@ export function parseSshRemoteExecutionSpec(value: unknown): SshRemoteExecutionS
   if (!host || !username || !remoteCwd || !Number.isInteger(portValue) || portValue < 1 || portValue > 65535) {
     return null;
   }
+  if (parsed.useHostAuth !== undefined && typeof parsed.useHostAuth !== "boolean") return null;
+
+  if (parsed.tailscaleSocket !== undefined && (typeof parsed.tailscaleSocket !== "string" || !/^\/[A-Za-z0-9_./-]+$/.test(parsed.tailscaleSocket))) return null;
+
+  if (parsed.tailscaleIdentity && !parsed.tailscaleSocket) return null;
 
   return {
+    ...(typeof parsed.useHostAuth === "boolean" ? { useHostAuth: parsed.useHostAuth } : {}),
+    ...(typeof parsed.tailscaleSocket === "string" ? { tailscaleSocket: parsed.tailscaleSocket } : {}),
+    ...(typeof parsed.tailscaleIdentity === "string" ? { tailscaleIdentity: parsed.tailscaleIdentity } : {}),
     host,
     port: portValue,
     username,
@@ -323,6 +373,10 @@ async function spawnText(
     });
 
     if (options.stdin != null && child.stdin) {
+      child.stdin.on("error", (error) => {
+        child.kill("SIGTERM");
+        finishReject(Object.assign(error, { code: null }));
+      });
       child.stdin.end(options.stdin);
     }
   });
@@ -373,8 +427,8 @@ async function withTempFile(
   };
 }
 
-async function createSshAuthArgs(
-  config: Pick<SshConnectionConfig, "privateKey" | "knownHosts" | "strictHostKeyChecking">,
+export async function createSshAuthArgs(
+  config: Pick<SshConnectionConfig, "privateKey" | "knownHosts" | "strictHostKeyChecking" | "tailscaleSocket" | "tailscaleIdentity" | "host">,
 ): Promise<{ args: string[]; cleanup: () => Promise<void> }> {
   const tempFiles: Array<() => Promise<void>> = [];
   const sshArgs = [
@@ -385,6 +439,15 @@ async function createSshAuthArgs(
     "-o",
     `StrictHostKeyChecking=${config.strictHostKeyChecking ? "yes" : "no"}`,
   ];
+
+  if (config.tailscaleIdentity && !config.tailscaleSocket) throw new Error("Tailscale connection is unavailable");
+  if (config.tailscaleSocket) {
+    if (!net.isIP(config.host) && !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(config.host)) throw new Error("Invalid Tailscale host");
+    if (!/^\/[A-Za-z0-9_./-]+$/.test(config.tailscaleSocket)) throw new Error("Invalid Tailscale socket path");
+    const configuredCli = process.env.PAPERCLIP_TAILSCALE_CLI?.trim();
+    const cli = configuredCli ? shellQuote(configuredCli).replaceAll("%", "%%") : "tailscale";
+    sshArgs.push("-o", `ProxyCommand=${cli} --socket=${config.tailscaleSocket} nc %h %p`);
+  }
 
   if (config.strictHostKeyChecking) {
     if (config.knownHosts) {
@@ -587,14 +650,23 @@ async function runSshScript(
 async function clearLocalDirectory(
   localDir: string,
   preserveEntries: string[] = [],
+  preserveNamesAtAnyDepth: string[] = [],
 ): Promise<void> {
   await fs.mkdir(localDir, { recursive: true });
-  const preserve = new Set(preserveEntries);
-  const entries = await fs.readdir(localDir);
+  const preserve = new Set([...preserveEntries, ...preserveNamesAtAnyDepth]);
+  const entries = await fs.readdir(localDir, { withFileTypes: true });
   await Promise.all(
     entries
-      .filter((entry) => !preserve.has(entry))
-      .map((entry) => fs.rm(path.join(localDir, entry), { recursive: true, force: true })),
+      .filter((entry) => !preserve.has(entry.name))
+      .map(async (entry) => {
+        const entryPath = path.join(localDir, entry.name);
+        if (preserveNamesAtAnyDepth.length > 0 && entry.isDirectory()) {
+          await clearLocalDirectory(entryPath, [], preserveNamesAtAnyDepth);
+          if ((await fs.readdir(entryPath)).length === 0) await fs.rmdir(entryPath);
+          return;
+        }
+        await fs.rm(entryPath, { recursive: true, force: true });
+      }),
   );
 }
 
@@ -654,6 +726,7 @@ async function streamLocalFileToSsh(input: {
   localFile: string;
   remoteScript: string;
   progress?: TransferProgress;
+  timeoutMs?: number;
 }): Promise<void> {
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [
@@ -664,6 +737,7 @@ async function streamLocalFileToSsh(input: {
     `sh -c ${shellQuote(input.remoteScript)}`,
   ];
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   await new Promise<void>((resolve, reject) => {
     const source = createReadStream(input.localFile);
     const ssh = spawn("ssh", sshArgs, {
@@ -680,6 +754,8 @@ async function streamLocalFileToSsh(input: {
       ssh.kill("SIGTERM");
       reject(error);
     };
+
+    if (input.timeoutMs) timer = setTimeout(() => fail(new Error("SSH archive upload timed out")), input.timeoutMs);
 
     ssh.stderr?.on("data", (chunk) => {
       sshStderr += String(chunk);
@@ -701,7 +777,317 @@ async function streamLocalFileToSsh(input: {
       }
       resolve();
     });
-  }).finally(auth.cleanup);
+  }).finally(async () => { clearTimeout(timer); await auth.cleanup(); });
+}
+
+export async function streamDirectoryToSsh(input: {
+  spec: SshConnectionConfig;
+  sourceDir: string;
+  targetDir: string;
+  mode: number;
+  excludeArgs?: readonly string[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  if (input.signal?.aborted) {
+    throw input.signal.reason instanceof Error ? input.signal.reason : new Error("SSH directory upload aborted");
+  }
+  const targetDir = input.targetDir.trim();
+  if (!targetDir) throw new Error("SSH directory target path is required");
+  if (!Number.isInteger(input.mode) || input.mode < 0 || input.mode > 0o777) {
+    throw new Error("Invalid SSH directory mode");
+  }
+  const excludeArgs = input.excludeArgs ?? [];
+  for (const arg of excludeArgs) {
+    if (!arg.startsWith("--exclude=") || arg.includes("\0")) {
+      throw new Error("Invalid SSH directory exclusion argument");
+    }
+  }
+  const sourceStat = await fs.stat(input.sourceDir);
+  if (!sourceStat.isDirectory()) throw new Error("SSH directory source must be a directory");
+
+  const auth = await createSshAuthArgs(input.spec);
+  const quotedTarget = shellQuote(targetDir);
+  const remoteScript =
+    `case "$(tar --version 2>/dev/null)" in *"GNU tar"*) set -- --delay-directory-restore ;; *) set -- ;; esac; ` +
+    `umask 077; test ! -L ${quotedTarget} && mkdir -p ${quotedTarget} && ` +
+    `tar "$@" -xzf - -C ${quotedTarget} && chmod ${input.mode.toString(8)} ${quotedTarget}`;
+  const sshArgs = [
+    ...auth.args,
+    "-p",
+    String(input.spec.port),
+    `${input.spec.username}@${input.spec.host}`,
+    `sh -c ${shellQuote(remoteScript)}`,
+  ];
+
+  const maxStderr = 16 * 1024;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let killEscalation: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tar = spawn(
+        "tar",
+        [...excludeArgs, "--no-xattrs", "-czf", "-", "-C", input.sourceDir, "."],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, COPYFILE_DISABLE: "1" },
+        },
+      );
+      const ssh = spawn("ssh", sshArgs, {
+        stdio: ["pipe", "ignore", "pipe"],
+      });
+
+      let tarStderr = "";
+      let sshStderr = "";
+      let tarClosed = false;
+      let sshClosed = false;
+      let tarCode: number | null = null;
+      let sshCode: number | null = null;
+      let settled = false;
+
+      const terminateChildren = () => {
+        try { tar.kill("SIGTERM"); } catch {}
+        try { ssh.kill("SIGTERM"); } catch {}
+        if (!killEscalation) {
+          killEscalation = setTimeout(() => {
+            try { tar.kill("SIGKILL"); } catch {}
+            try { ssh.kill("SIGKILL"); } catch {}
+          }, 5_000);
+          killEscalation.unref?.();
+        }
+      };
+
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        terminateChildren();
+        reject(error);
+      };
+
+      const maybeFinish = () => {
+        if (settled || !tarClosed || !sshClosed) return;
+        if (sshCode !== 0) {
+          settled = true;
+          reject(new Error(sshStderr.trim() || `ssh exited with code ${sshCode ?? -1}`));
+          return;
+        }
+        if (tarCode !== 0) {
+          settled = true;
+          reject(new Error(tarStderr.trim() || `tar exited with code ${tarCode ?? -1}`));
+          return;
+        }
+        settled = true;
+        resolve();
+      };
+
+      const timeoutMs = input.timeoutMs ?? 300_000;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => fail(new Error("SSH directory upload timed out")), timeoutMs);
+      }
+
+      if (input.signal) {
+        onAbort = () => {
+          const reason = input.signal?.reason;
+          fail(reason instanceof Error ? reason : new Error("SSH directory upload aborted"));
+        };
+        if (input.signal.aborted) {
+          onAbort();
+          return;
+        }
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      tar.stderr?.on("data", (chunk) => {
+        if (tarStderr.length < maxStderr) tarStderr += String(chunk).slice(0, maxStderr - tarStderr.length);
+      });
+      ssh.stderr?.on("data", (chunk) => {
+        if (sshStderr.length < maxStderr) sshStderr += String(chunk).slice(0, maxStderr - sshStderr.length);
+      });
+      ssh.stdin?.on("error", () => {});
+      tar.stdout?.on("error", (error) => fail(error));
+      tar.on("error", fail);
+      ssh.on("error", fail);
+
+      tar.stdout?.pipe(ssh.stdin!);
+
+      const maybeClearEscalation = () => {
+        if (tarClosed && sshClosed && killEscalation) {
+          clearTimeout(killEscalation);
+          killEscalation = undefined;
+        }
+      };
+
+      tar.on("close", (code, signal) => {
+        tarClosed = true;
+        tarCode = code;
+        maybeClearEscalation();
+        if (code !== 0) {
+          if (signal === "SIGPIPE" && !sshClosed) return;
+          try { ssh.stdin?.end(); } catch {}
+          fail(new Error(tarStderr.trim() || `tar exited with code ${code ?? -1}`));
+          return;
+        }
+        maybeFinish();
+      });
+      ssh.on("close", (code) => {
+        sshClosed = true;
+        sshCode = code;
+        maybeClearEscalation();
+        if (code !== 0) {
+          fail(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
+          return;
+        }
+        maybeFinish();
+      });
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (input.signal && onAbort) input.signal.removeEventListener("abort", onAbort);
+    await auth.cleanup();
+  }
+}
+
+export async function streamFileToSsh(input: {
+  spec: SshConnectionConfig;
+  sourcePath: string;
+  targetPath: string;
+  mode: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  if (input.signal?.aborted) {
+    throw input.signal.reason instanceof Error ? input.signal.reason : new Error("SSH file upload aborted");
+  }
+  const targetPath = input.targetPath.trim();
+  if (!targetPath || targetPath.endsWith("/") || targetPath === "." || targetPath.includes("\0")) {
+    throw new Error("SSH file target path is required");
+  }
+  if (!Number.isInteger(input.mode) || input.mode < 0 || input.mode > 0o777) {
+    throw new Error("Invalid SSH file mode");
+  }
+  const sourceStat = await fs.stat(input.sourcePath);
+  if (!sourceStat.isFile()) throw new Error("SSH file source must be a regular file");
+
+  const auth = await createSshAuthArgs(input.spec);
+  const directory = path.posix.dirname(targetPath);
+  const quotedDirectory = shellQuote(directory);
+  const quotedTarget = shellQuote(targetPath);
+  const quotedTempTemplate = shellQuote(path.posix.join(directory, ".paperclip-runner-file.XXXXXX"));
+  const remoteScript =
+    `umask 077; mkdir -p ${quotedDirectory} && ` +
+    `paperclip_stage_file=$(mktemp ${quotedTempTemplate}) && ` +
+    `trap 'rm -f "$paperclip_stage_file"' EXIT HUP INT TERM && ` +
+    `gzip -dc > "$paperclip_stage_file" && ` +
+    `chmod ${input.mode.toString(8)} "$paperclip_stage_file" && ` +
+    `[ ! -d ${quotedTarget} ] && mv -f "$paperclip_stage_file" ${quotedTarget}`;
+  const sshArgs = [
+    ...auth.args,
+    "-p",
+    String(input.spec.port),
+    `${input.spec.username}@${input.spec.host}`,
+    `sh -c ${shellQuote(remoteScript)}`,
+  ];
+
+  const maxStderr = 16 * 1024;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let killEscalation: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const source = createReadStream(input.sourcePath);
+      const gzip = createGzip({ level: 1 });
+      const ssh = spawn("ssh", sshArgs, {
+        stdio: ["pipe", "ignore", "pipe"],
+      });
+
+      let sshStderr = "";
+      let gzipEnded = false;
+      let stdinFinished = false;
+      let settled = false;
+
+      const terminate = () => {
+        source.destroy();
+        gzip.destroy();
+        try { ssh.stdin?.end(); } catch {}
+        try { ssh.kill("SIGTERM"); } catch {}
+        if (!killEscalation) {
+          killEscalation = setTimeout(() => {
+            try { ssh.kill("SIGKILL"); } catch {}
+          }, 5_000);
+          killEscalation.unref?.();
+        }
+      };
+
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        terminate();
+        reject(error);
+      };
+
+      const timeoutMs = input.timeoutMs ?? 300_000;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => fail(new Error("SSH file upload timed out")), timeoutMs);
+      }
+
+      if (input.signal) {
+        onAbort = () => {
+          const reason = input.signal?.reason;
+          fail(reason instanceof Error ? reason : new Error("SSH file upload aborted"));
+        };
+        if (input.signal.aborted) {
+          onAbort();
+          return;
+        }
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      ssh.stderr?.on("data", (chunk) => {
+        if (sshStderr.length < maxStderr) sshStderr += String(chunk).slice(0, maxStderr - sshStderr.length);
+      });
+      ssh.stdin?.on("error", () => {});
+      ssh.stdin?.on("finish", () => {
+        stdinFinished = true;
+      });
+      source.on("error", fail);
+      gzip.on("error", fail);
+      gzip.on("end", () => {
+        gzipEnded = true;
+      });
+      ssh.on("error", fail);
+
+      source.pipe(gzip).pipe(ssh.stdin!);
+
+      ssh.on("close", (code) => {
+        if (killEscalation) {
+          clearTimeout(killEscalation);
+          killEscalation = undefined;
+        }
+        if (settled) return;
+        if (code !== 0) {
+          settled = true;
+          source.destroy();
+          gzip.destroy();
+          reject(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
+          return;
+        }
+        if (!gzipEnded || !stdinFinished) {
+          settled = true;
+          source.destroy();
+          gzip.destroy();
+          reject(new Error("SSH file upload ended before transfer completed"));
+          return;
+        }
+        settled = true;
+        resolve();
+      });
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (input.signal && onAbort) input.signal.removeEventListener("abort", onAbort);
+    await auth.cleanup();
+  }
 }
 
 async function streamSshToLocalFile(input: {
@@ -709,6 +1095,8 @@ async function streamSshToLocalFile(input: {
   remoteScript: string;
   localFile: string;
   progress?: TransferProgress;
+  timeoutMs?: number;
+  exclusive?: boolean;
 }): Promise<void> {
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [
@@ -719,46 +1107,62 @@ async function streamSshToLocalFile(input: {
     `sh -c ${shellQuote(input.remoteScript)}`,
   ];
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   await new Promise<void>((resolve, reject) => {
     const ssh = spawn("ssh", sshArgs, {
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const sink = createWriteStream(input.localFile, { mode: 0o600 });
+    const sink = createWriteStream(input.localFile, { mode: 0o600, ...(input.exclusive ? { flags: "wx" } : {}) });
 
     let sshStderr = "";
     let settled = false;
+    let sshClosed = false;
+    let streamFinished = false;
+
+    const settle = () => {
+      if (settled || !sshClosed || !streamFinished) return;
+      settled = true;
+      resolve();
+    };
 
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
       ssh.kill("SIGTERM");
+      ssh.stdout.destroy();
+      input.progress?.counter.destroy();
       sink.destroy();
       reject(error);
     };
 
+    if (input.timeoutMs) timer = setTimeout(() => fail(new Error("SSH archive download timed out")), input.timeoutMs);
+
+    const onStreamFinished = (error: NodeJS.ErrnoException | null) => {
+      if (error) {
+        fail(error);
+        return;
+      }
+      streamFinished = true;
+      settle();
+    };
     if (input.progress) {
-      input.progress.counter.on("error", fail);
-      ssh.stdout?.pipe(input.progress.counter).pipe(sink);
+      pipeline(ssh.stdout, input.progress.counter, sink, onStreamFinished);
     } else {
-      ssh.stdout?.pipe(sink);
+      pipeline(ssh.stdout, sink, onStreamFinished);
     }
     ssh.stderr?.on("data", (chunk) => {
       sshStderr += String(chunk);
     });
     ssh.on("error", fail);
-    sink.on("error", fail);
     ssh.on("close", (code) => {
-      sink.end(() => {
-        if (settled) return;
-        settled = true;
-        if ((code ?? 0) !== 0) {
-          reject(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
-          return;
-        }
-        resolve();
-      });
+      if ((code ?? 0) !== 0) {
+        fail(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
+        return;
+      }
+      sshClosed = true;
+      settle();
     });
-  }).finally(auth.cleanup);
+  }).finally(async () => { clearTimeout(timer); await auth.cleanup(); });
 }
 
 async function importGitWorkspaceToSsh(input: {
@@ -1277,6 +1681,19 @@ export function buildKnownHostsEntry(input: {
   return `[${input.host}]:${input.port} ${input.publicKey.trim()}`;
 }
 
+// Login-profile sourcing shared by runSshCommand and buildSshSpawnTarget.
+// `command .` removes the POSIX special-builtin behavior of `.`: under dash
+// (/bin/sh on Debian and Ubuntu), a bash-only line in a profile such as
+// `export -a` would otherwise exit the whole shell before `|| true` runs. With
+// `command .`, the profile stops at the failing line, the exports made before
+// it stay in effect, and the wrapper goes on to run the command.
+const LOGIN_PROFILE_SOURCE_LINES = [
+  'if [ -f /etc/profile ]; then command . /etc/profile >/dev/null 2>&1 || true; fi',
+  'if [ -f "$HOME/.profile" ]; then command . "$HOME/.profile" >/dev/null 2>&1 || true; fi',
+  'if [ -f "$HOME/.bash_profile" ]; then command . "$HOME/.bash_profile" >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then command . "$HOME/.bashrc" >/dev/null 2>&1 || true; fi',
+  'if [ -f "$HOME/.zprofile" ]; then command . "$HOME/.zprofile" >/dev/null 2>&1 || true; fi',
+];
+
 export async function runSshCommand(
   config: SshConnectionConfig,
   remoteCommand: string,
@@ -1313,10 +1730,7 @@ export async function runSshCommand(
     // .bashrc still resolves node without a double-run of the setup.
     const envArgs = envEntries.map(([key, value]) => `${key}=${shellQuote(value)}`);
     const remoteScript = [
-      'if [ -f /etc/profile ]; then . /etc/profile >/dev/null 2>&1 || true; fi',
-      'if [ -f "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 || true; fi',
-      'if [ -f "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile" >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc" >/dev/null 2>&1 || true; fi',
-      'if [ -f "$HOME/.zprofile" ]; then . "$HOME/.zprofile" >/dev/null 2>&1 || true; fi',
+      ...LOGIN_PROFILE_SOURCE_LINES,
       envArgs.length > 0
         ? `exec env ${envArgs.join(" ")} sh -c ${shellQuote(remoteCommand)}`
         : `exec sh -c ${shellQuote(remoteCommand)}`,
@@ -1326,19 +1740,14 @@ export async function runSshCommand(
       "-p",
       String(config.port),
       `${config.username}@${config.host}`,
-      `sh -c ${shellQuote(remoteScript)}`,
+      `sh -c ${shellQuote(SSH_STDIN_COMMAND)}`,
     );
 
-    return options.stdin != null
-      ? await spawnText("ssh", sshArgs, {
-          stdin: options.stdin,
-          timeout: options.timeoutMs ?? 15_000,
-          maxBuffer: options.maxBuffer ?? 1024 * 128,
-        })
-      : await execFileText("ssh", sshArgs, {
-          timeout: options.timeoutMs ?? 15_000,
-          maxBuffer: options.maxBuffer ?? 1024 * 128,
-        });
+    return await spawnText("ssh", sshArgs, {
+      stdin: Buffer.from(remoteScript).toString("base64") + "\n" + (options.stdin ?? ""),
+      timeout: options.timeoutMs ?? 15_000,
+      maxBuffer: options.maxBuffer ?? 1024 * 128,
+    });
   } finally {
     await cleanup();
   }
@@ -1352,6 +1761,7 @@ export async function buildSshSpawnTarget(input: {
 }): Promise<{
   command: string;
   args: string[];
+  stdinPrefix: string;
   cleanup: () => Promise<void>;
 }> {
   for (const key of Object.keys(input.env)) {
@@ -1377,10 +1787,7 @@ export async function buildSshSpawnTarget(input: {
   // directly when no .bash_profile exists, so a host that adds nvm in
   // .bashrc still resolves node without a double-run of the setup.
   const remoteScript = [
-    'if [ -f /etc/profile ]; then . /etc/profile >/dev/null 2>&1 || true; fi',
-    'if [ -f "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 || true; fi',
-    'if [ -f "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile" >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc" >/dev/null 2>&1 || true; fi',
-    'if [ -f "$HOME/.zprofile" ]; then . "$HOME/.zprofile" >/dev/null 2>&1 || true; fi',
+    ...LOGIN_PROFILE_SOURCE_LINES,
     `cd ${shellQuote(input.spec.remoteCwd)}`,
     envArgs.length > 0
       ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`
@@ -1391,12 +1798,13 @@ export async function buildSshSpawnTarget(input: {
     "-p",
     String(input.spec.port),
     `${input.spec.username}@${input.spec.host}`,
-    `sh -c ${shellQuote(remoteScript)}`,
+    `sh -c ${shellQuote(SSH_STDIN_COMMAND)}`,
   );
 
   return {
     command: "ssh",
     args: sshArgs,
+    stdinPrefix: Buffer.from(remoteScript).toString("base64") + "\n",
     cleanup: auth.cleanup,
   };
 }
@@ -1530,6 +1938,7 @@ export async function syncDirectoryFromSsh(input: {
   localDir: string;
   exclude?: string[];
   preserveLocalEntries?: string[];
+  preserveLocalNamesAtAnyDepth?: string[];
   onProgress?: RuntimeProgressSink;
   progressLabel?: string;
 }): Promise<void> {
@@ -1630,7 +2039,7 @@ export async function syncDirectoryFromSsh(input: {
     });
     await progress?.finish();
 
-    await clearLocalDirectory(input.localDir, input.preserveLocalEntries);
+    await clearLocalDirectory(input.localDir, input.preserveLocalEntries, input.preserveLocalNamesAtAnyDepth);
     await copyDirectoryContents(stagingDir, input.localDir);
   } catch (error) {
     await progress?.fail();
@@ -1835,7 +2244,8 @@ async function restoreWorkspaceRootFromSsh(input: {
       remoteDir,
       localDir: input.localDir,
       exclude: [".git", ".paperclip-runtime", ...projectRepositoryEntries],
-      preserveLocalEntries: [".git", ...projectRepositoryEntries],
+      preserveLocalEntries: projectRepositoryEntries,
+      preserveLocalNamesAtAnyDepth: [".git"],
       onProgress: input.onProgress,
       progressLabel: input.progressLabel,
     });

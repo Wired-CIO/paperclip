@@ -1,4 +1,5 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
+import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
 import { eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
@@ -31,9 +32,12 @@ export interface HeartbeatRunOutputInput {
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "redact">;
   secretKeys: Set<string>;
   appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
+  appendRunEventBatch?: ReturnType<typeof createHeartbeatLifecycle>["appendRunEventBatch"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   assertWriterAuthority?: () => Promise<void>;
   runtimeLogSecretValues?: readonly string[];
+  deferNativeLogRecovery?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
@@ -63,6 +67,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     identityRedactor,
     secretKeys,
     appendRunEvent,
+    appendRunEventBatch,
     getCurrentUserRedactionOptions,
   } = input;
   let handle: RunLogHandle | null = null;
@@ -82,6 +87,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   let persistedLogBytes = Number(run.logBytes ?? 0);
   let progressWrite: Promise<void> | null = null;
   let recordingFailureReported = false;
+  let deferredLogRecovery: Promise<void> | null = null;
   const flushOutputProgress = async (opts?: { force?: boolean }) => {
     if (progressWrite) {
       await progressWrite;
@@ -124,14 +130,16 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     const run = currentRun;
     if (run.logStore != null && !isRunLogStoreType(run.logStore))
       throw new Error("Run log backend is not supported");
-    handle = await runLogStore.begin({
+    const previousStore = run.logStore ?? undefined;
+    handle = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
       companyId: run.companyId,
       agentId: run.agentId,
       runId,
       newRun: isNewRunLog(run),
       assertWriterAuthority: input.assertWriterAuthority,
-      previousStore: run.logStore ?? undefined,
-    });
+      previousStore,
+      signal: input.signal,
+    }), input.signal));
 
     outputSeq = handle.initialSequence ?? outputSeq;
     persistedLogBytes = handle.initialBytes ?? persistedLogBytes;
@@ -288,8 +296,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         flush: () => runLogStore.flush!(handle!),
       });
     })();
-    if (handle.store === "s3_segments" && run.runtimeMode === "native")
-      await (await getNativeExporter()).recover();
+    if (handle.store === "s3_segments" && run.runtimeMode === "native") {
+      const recovering = getNativeExporter().then(exporter => exporter.recover());
+      if (input.deferNativeLogRecovery) deferredLogRecovery = recovering.catch(reportRecordingFailure);
+      else await recovering;
+    }
     // Output begins before runtime selection persists native mode. Keep the
     // source-aware callback available without querying native sources for
     // ordinary legacy output.
@@ -313,20 +324,38 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       });
     };
 
-    const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
-      event = identityRedactor.redact(event);
+    const normalizeAdapterEvent = (raw: AdapterRuntimeEvent) => {
+      const event = identityRedactor.redact(raw);
       const eventType = event.eventType.trim();
-      // This namespace attests host-owned handoff cleanup. Legacy adapters do
-      // not carry nativeSource identities, so they must never author it.
-      if (!eventType || eventType.startsWith("legacy.case_handoff_")) return;
-      await appendRunEvent(currentRun, {
+      if (!eventType) return null;
+      return {
         eventType: eventType.slice(0, 120),
         stream: event.stream,
         level: event.level,
         color: event.color,
         message: event.message,
         payload: event.payload,
-      });
+      };
+    };
+
+    const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
+      const normalized = normalizeAdapterEvent(event);
+      if (!normalized) return;
+      await appendRunEvent(currentRun, normalized);
+    };
+
+    const onAdapterEventBatch = async (events: readonly AdapterRuntimeEvent[]) => {
+      const normalized = events
+        .map(normalizeAdapterEvent)
+        .filter((event): event is NonNullable<typeof event> => event !== null);
+      if (normalized.length === 0) return;
+      if (appendRunEventBatch && normalized.length > 1) {
+        await appendRunEventBatch(currentRun, normalized);
+        return;
+      }
+      for (const event of normalized) {
+        await appendRunEvent(currentRun, event);
+      }
     };
 
     return {
@@ -336,6 +365,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       onPersistedNativeLog,
       onAdapterMeta,
       onAdapterEvent,
+      onAdapterEventBatch,
     };
   }
 
@@ -346,6 +376,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     },
     outputProgressState,
     flushOutputProgress,
+    settleDeferredLogRecovery: async () => { await deferredLogRecovery; },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
     get stdoutExcerpt() {
       return stdoutExcerpt;

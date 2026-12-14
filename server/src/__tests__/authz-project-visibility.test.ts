@@ -17,6 +17,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { logger } from "../middleware/logger.js";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 import {
   authorizationService,
   type AuthorizationAction,
@@ -494,6 +495,9 @@ describeEmbeddedPostgres("project visibility in decideBase", () => {
       const selects = vi.spyOn(db, "select");
       async function countSelects(mode: "off" | "enforce", userId: string) {
         vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", mode);
+        // Membership and grant reads are cached across requests; start every
+        // count cold so the comparison is between decision paths, not caches.
+        clearMembershipReadCacheForDb(db);
         selects.mockClear();
         await authorizationService(db).decide({
           actor: sessionActor(userId),
