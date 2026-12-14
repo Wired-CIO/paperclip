@@ -62,7 +62,7 @@ describeEmbeddedPostgres("records: linked tasks follow project visibility", () =
     const companyId = f.owner.companyId;
     const service = recordsService(ctx.db);
     const database = await service.createDatabase(companyId, { path: "crm/accounts", name: "Accounts" });
-    const record = await service.createRecord(companyId, database.id, { title: "Acme" });
+    const record = await service.createRecord(companyId, database.id, { title: "Acme", properties: {} });
     await service.linkRecordIssue(companyId, record.id, { issueId: f.visibleTask.id, relationship: "work" });
     await service.linkRecordIssue(companyId, record.id, { issueId: f.hiddenTask.id, relationship: "work" });
 
