@@ -2925,6 +2925,18 @@ export function agentRoutes(
     );
   }
 
+  async function assertNewDesiredSkillsAllowed(
+    existing: { id: string; companyId: string; adapterConfig: unknown },
+    nextAdapterConfig: Record<string, unknown>,
+  ) {
+    const current = new Set(readPaperclipSkillSyncPreference(asRecord(existing.adapterConfig) ?? {}).desiredSkills);
+    await assertAgentMaySeeSkills(
+      existing.companyId,
+      existing.id,
+      readPaperclipSkillSyncPreference(nextAdapterConfig).desiredSkills.filter((key) => !current.has(key)),
+    );
+  }
+
   async function resolveDesiredSkillAssignment(
     companyId: string,
     adapterType: string,
@@ -4405,6 +4417,7 @@ export function agentRoutes(
         : null,
     );
     const rollbackAdapterConfig = asRecord(rollbackConfig.adapterConfig) ?? {};
+    await assertNewDesiredSkillsAllowed(existing, rollbackAdapterConfig);
     const existingRollbackProvider = asRecord(existing.adapterConfig)?.provider;
     if (rollbackAdapterType !== existing.adapterType || (rollbackAdapterType === "paperclip_runner"
       && rollbackAdapterConfig.provider !== existingRollbackProvider
@@ -5770,12 +5783,7 @@ export function agentRoutes(
       if (req.actor.type === "agent" && rawEffectiveAdapterConfig.homeMode !== existingAdapterConfig.homeMode)
         throw forbidden("Only an operator can configure Runner homeMode.");
       if (requestedAdapterConfig) {
-        const existingDesired = new Set(readPaperclipSkillSyncPreference(existingAdapterConfig).desiredSkills);
-        await assertAgentMaySeeSkills(
-          existing.companyId,
-          existing.id,
-          readPaperclipSkillSyncPreference(rawEffectiveAdapterConfig).desiredSkills.filter((key) => !existingDesired.has(key)),
-        );
+        await assertNewDesiredSkillsAllowed(existing, rawEffectiveAdapterConfig);
       }
       if (changingAdapterType || requestedAdapterConfig) {
         assertNoAgentLocalAdapterHostCommandMutation(

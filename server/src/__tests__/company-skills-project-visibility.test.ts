@@ -169,6 +169,14 @@ describeEmbeddedPostgres("skill project bindings", () => {
     await db.insert(principalPermissionGrants).values({
       companyId,
       principalType: "user",
+      principalId: ownerId,
+      permissionKey: "agents:create",
+      scope: null,
+      grantedByUserId: null,
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId,
+      principalType: "user",
       principalId: salesOperatorId,
       permissionKey: "projects:access",
       scope: { categoryIds: [sales!.id] },
@@ -266,6 +274,50 @@ describeEmbeddedPostgres("skill project bindings", () => {
       expect(res.status).toBe(422);
       expect(res.body.details).toMatchObject({ code: "skill_project_binding_denied" });
       expect(await desiredSkillsOf(s.salesAgent.id)).toEqual([]);
+    });
+
+    it("rejects a case-variant key, a slug, and an id for a bound skill", async () => {
+      vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+      const s = await seed();
+      for (const ref of ["LOCAL/DELIVERY-ONLY", "delivery-only", s.deliverySkill.id]) {
+        const patched = await request(app(s.owner))
+          .patch(`/api/agents/${s.salesAgent.id}`)
+          .send({ adapterConfig: { paperclipSkillSync: { desiredSkills: [ref] } } });
+        expect(patched.status).toBe(422);
+        const synced = await sync(s.owner, s.salesAgent.id, ref);
+        expect(synced.status).toBe(422);
+      }
+      expect(await desiredSkillsOf(s.salesAgent.id)).toEqual([]);
+    });
+
+    it("rejects a config rollback that would restore a skill the agent may not use", async () => {
+      vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "off");
+      const s = await seed();
+      expect((await sync(s.owner, s.salesAgent.id, DELIVERY_KEY)).status).toBe(200);
+      expect((await sync(s.owner, s.salesAgent.id, DELIVERY_KEY, "remove")).status).toBe(200);
+      const revisions = await request(app(s.owner)).get(`/api/agents/${s.salesAgent.id}/config-revisions`);
+      expect(revisions.status).toBe(200);
+      const withSkill = (revisions.body as Array<{ id: string; afterConfig: any }>).find((revision) =>
+        revision.afterConfig?.adapterConfig?.paperclipSkillSync?.desiredSkills?.includes(DELIVERY_KEY));
+      expect(withSkill).toBeDefined();
+
+      vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+      const res = await request(app(s.owner))
+        .post(`/api/agents/${s.salesAgent.id}/config-revisions/${withSkill!.id}/rollback`)
+        .send({});
+      expect(res.status).toBe(422);
+      expect(res.body.details).toMatchObject({ code: "skill_project_binding_denied" });
+      expect(await desiredSkillsOf(s.salesAgent.id)).toEqual([]);
+    });
+
+    it("rejects creating an agent with no project and a bound skill", async () => {
+      vi.stubEnv("PAPERCLIP_PROJECT_ACCESS_MODE", "enforce");
+      const s = await seed();
+      const res = await request(app(s.owner))
+        .post(`/api/companies/${s.companyId}/agents`)
+        .send({ name: "Fresh", role: "engineer", adapterType: "codex_local", adapterConfig: {}, desiredSkills: [DELIVERY_KEY] });
+      expect(res.status).toBe(422);
+      expect(res.body.details).toMatchObject({ code: "skill_project_binding_denied" });
     });
 
     it("allows a Delivery-bound agent and a Delivery-leading agent", async () => {
