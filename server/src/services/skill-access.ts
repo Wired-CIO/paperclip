@@ -5,6 +5,7 @@ import { and, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { activityLog, companySkills, companySkillSources, projectSkillSources, projects, type Db } from '@paperclipai/db';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
 import { notFound } from '../errors.js';
+import { boundEntityPredicate, projectAccessMode, resolveProjectVisibility } from './project-visibility.js';
 
 // Carries the authenticated identity through shared services, including native API dispatch.
 // Background operations must install their stored, revalidated setup identity explicitly.
@@ -40,11 +41,20 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     const permitted = new Set((await projectIds(companyId)).map(binding => binding.sourceId));
     return sources.filter(source => source.scope === 'company' || permitted.has(source.id)).map(source => source.id);
   }
+  // A skill bound to projects is hidden from a restricted board user who sees none of them;
+  // an unbound skill stays visible. Agents and system callers are not narrowed here.
+  async function projectBindingCondition(companyId: string) {
+    if (projectAccessMode() !== 'enforce' || actor?.type !== 'board' || !actor.userId) return sql`true`;
+    if (actor.source === 'local_implicit' || actor.isInstanceAdmin) return sql`true`;
+    const resolution = await resolveProjectVisibility(db, { companyId, principalType: 'user', principalId: actor.userId });
+    return boundEntityPredicate(db, resolution, companyId, 'skill', companySkills.id);
+  }
   async function condition(companyId: string) {
     if (!canReadCompany(companyId)) return sql`false`;
+    const bound = await projectBindingCondition(companyId);
     const ids = await visibleSourceIds(companyId);
-    if (ids === null) return sql`true`;
-    return or(isNull(companySkills.accessSourceId), ids.length ? inArray(companySkills.accessSourceId, ids) : sql`false`)!;
+    if (ids === null) return bound;
+    return and(or(isNull(companySkills.accessSourceId), ids.length ? inArray(companySkills.accessSourceId, ids) : sql`false`), bound)!;
   }
   async function assertSkill(companyId: string, skillId: string) {
     const [row] = await db.select({ id: companySkills.id }).from(companySkills)

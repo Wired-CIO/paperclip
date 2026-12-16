@@ -4,6 +4,7 @@ import {
   caseDocuments,
   cases,
   companyMemberships,
+  companySkills,
   issueDocuments,
   issues,
   pipelineDocuments,
@@ -223,6 +224,75 @@ export function boundEntityPredicate(
   );
 
   return or(not(bindingRowExists), boundToVisibleProject)!;
+}
+
+/**
+ * Of `skillRefs` (key, slug or id), those that name a skill bound to projects
+ * and share none with the agent's own projects (bound plus led). An unbound
+ * skill is always allowed; an agent with no project can take only unbound ones.
+ */
+export async function skillRefsOutsideAgentProjects(
+  db: Db,
+  companyId: string,
+  agentId: string,
+  skillRefs: string[],
+): Promise<string[]> {
+  if (skillRefs.length === 0) return [];
+  const refs = new Set(skillRefs);
+  const skillBindings = await db
+    .select({
+      id: companySkills.id,
+      key: companySkills.key,
+      slug: companySkills.slug,
+      projectId: projectBindings.projectId,
+    })
+    .from(companySkills)
+    .innerJoin(
+      projectBindings,
+      and(
+        eq(projectBindings.companyId, companySkills.companyId),
+        eq(projectBindings.targetType, "skill" satisfies ProjectBindingTargetType),
+        eq(projectBindings.targetId, sql`${companySkills.id}::text`),
+      ),
+    )
+    .where(and(
+      eq(companySkills.companyId, companyId),
+      or(
+        inArray(companySkills.key, skillRefs),
+        inArray(companySkills.slug, skillRefs),
+        inArray(sql`${companySkills.id}::text`, skillRefs),
+      ),
+    ));
+  if (skillBindings.length === 0) return [];
+
+  const [agentBindings, ledProjects] = await Promise.all([
+    db
+      .select({ projectId: projectBindings.projectId })
+      .from(projectBindings)
+      .where(and(
+        eq(projectBindings.companyId, companyId),
+        eq(projectBindings.targetType, "agent" satisfies ProjectBindingTargetType),
+        eq(projectBindings.targetId, agentId),
+      )),
+    db
+      .select({ projectId: projects.id })
+      .from(projects)
+      .where(and(eq(projects.companyId, companyId), eq(projects.leadAgentId, agentId))),
+  ]);
+  const agentProjectIds = new Set([...agentBindings, ...ledProjects].map((row) => row.projectId));
+
+  const projectsBySkill = new Map<string, { names: string[]; projectIds: Set<string> }>();
+  for (const row of skillBindings) {
+    const entry = projectsBySkill.get(row.id) ?? { names: [row.key, row.slug, row.id], projectIds: new Set<string>() };
+    entry.projectIds.add(row.projectId);
+    projectsBySkill.set(row.id, entry);
+  }
+  const denied = new Set<string>();
+  for (const { names, projectIds } of projectsBySkill.values()) {
+    if ([...projectIds].some((projectId) => agentProjectIds.has(projectId))) continue;
+    for (const name of names) if (refs.has(name)) denied.add(name);
+  }
+  return [...denied].sort();
 }
 
 /**
