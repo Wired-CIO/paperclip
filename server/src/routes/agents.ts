@@ -142,7 +142,7 @@ import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } f
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, isProjectHiddenByProjectVisibility, isProjectVisibilityDenial, issueListProjectVisibility } from "./authz.js";
-import { agentVisibilityPredicate, projectAccessMode } from "../services/project-visibility.js";
+import { agentVisibilityPredicate, projectAccessMode, skillRefsOutsideAgentProjects } from "../services/project-visibility.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -2906,13 +2906,44 @@ export function agentRoutes(
     };
   }
 
+  // A skill bound to projects can only be newly assigned to an agent that belongs to one of them.
+  async function assertAgentMaySeeSkills(companyId: string, agentId: string, skillRefs: string[]) {
+    const accessMode = projectAccessMode();
+    if (accessMode === "off" || skillRefs.length === 0) return;
+    const denied = await skillRefsOutsideAgentProjects(db, companyId, agentId, skillRefs);
+    if (denied.length === 0) return;
+    if (accessMode === "shadow") {
+      logger.info(
+        { event: "skill_binding_shadow_deny", companyId, agentId, skills: denied },
+        "Skill project binding would deny this assignment (shadow mode; allowed)",
+      );
+      return;
+    }
+    throw unprocessable(
+      `Skills are bound to projects this agent does not belong to: ${denied.join(", ")}.`,
+      { code: "skill_project_binding_denied", skills: denied },
+    );
+  }
+
+  async function assertNewDesiredSkillsAllowed(
+    existing: { id: string; companyId: string; adapterConfig: unknown },
+    nextAdapterConfig: Record<string, unknown>,
+  ) {
+    const current = new Set(readPaperclipSkillSyncPreference(asRecord(existing.adapterConfig) ?? {}).desiredSkills);
+    await assertAgentMaySeeSkills(
+      existing.companyId,
+      existing.id,
+      readPaperclipSkillSyncPreference(nextAdapterConfig).desiredSkills.filter((key) => !current.has(key)),
+    );
+  }
+
   async function resolveDesiredSkillAssignment(
     companyId: string,
     adapterType: string,
     adapterConfig: Record<string, unknown>,
     requestedDesiredSkills: AgentDesiredSkillEntry[] | undefined,
     mode: AgentSkillAssignmentMode,
-    options: { tolerateUnknownDesiredSkills?: boolean } = {},
+    options: { tolerateUnknownDesiredSkills?: boolean; agentId?: string } = {},
   ) {
     if (!requestedDesiredSkills) {
       return {
@@ -2965,6 +2996,14 @@ export function agentRoutes(
       (entry) => !isConnectorSkill(entry.key) && (adapterType !== "paperclip_runner"
         || entry.key.trim().toLowerCase() !== PAPERCLIP_OPERATIONAL_SKILL_KEY),
     );
+    if (options.agentId) {
+      const currentKeys = new Set(currentSkillEntries.map((entry) => entry.key));
+      await assertAgentMaySeeSkills(
+        companyId,
+        options.agentId,
+        desiredSkillEntries.map((entry) => entry.key).filter((key) => !currentKeys.has(key)),
+      );
+    }
     const desiredSkills = desiredSkillEntries.map((entry) => entry.key);
     const resolvedKeys = new Set([
       ...resolvedCurrentSkillEntries.map((entry) => entry.key),
@@ -3960,7 +3999,7 @@ export function agentRoutes(
         // Toggling a resolvable skill must not fail just because the agent
         // already carries stale desired keys (e.g. a skill removed from the
         // library). Preserve those keys so they remain visible/removable.
-        { tolerateUnknownDesiredSkills: true },
+        { tolerateUnknownDesiredSkills: true, agentId: agent.id },
       );
       if (!desiredSkills || !desiredSkillEntries || !runtimeSkillEntries) {
         throw unprocessable("Skill sync requires desiredSkills.");
@@ -4378,6 +4417,7 @@ export function agentRoutes(
         : null,
     );
     const rollbackAdapterConfig = asRecord(rollbackConfig.adapterConfig) ?? {};
+    await assertNewDesiredSkillsAllowed(existing, rollbackAdapterConfig);
     const existingRollbackProvider = asRecord(existing.adapterConfig)?.provider;
     if (rollbackAdapterType !== existing.adapterType || (rollbackAdapterType === "paperclip_runner"
       && rollbackAdapterConfig.provider !== existingRollbackProvider
@@ -4657,6 +4697,7 @@ export function agentRoutes(
         ),
       ),
       "add",
+      { agentId: hiredAgentId },
     );
     const normalizedAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
       companyId,
@@ -4979,6 +5020,7 @@ export function agentRoutes(
         ),
       ),
       "add",
+      { agentId },
     );
     const normalizedAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
       companyId,
@@ -5740,6 +5782,9 @@ export function agentRoutes(
       }
       if (req.actor.type === "agent" && rawEffectiveAdapterConfig.homeMode !== existingAdapterConfig.homeMode)
         throw forbidden("Only an operator can configure Runner homeMode.");
+      if (requestedAdapterConfig) {
+        await assertNewDesiredSkillsAllowed(existing, rawEffectiveAdapterConfig);
+      }
       if (changingAdapterType || requestedAdapterConfig) {
         assertNoAgentLocalAdapterHostCommandMutation(
           req,

@@ -4,6 +4,7 @@ import {
   caseDocuments,
   cases,
   companyMemberships,
+  companySkills,
   issueDocuments,
   issues,
   pipelineDocuments,
@@ -15,7 +16,7 @@ import {
   routines,
   type Db,
 } from "@paperclipai/db";
-import type { PermissionKey, PrincipalType, ProjectBindingTargetType } from "@paperclipai/shared";
+import { normalizeAgentUrlKey, type PermissionKey, type PrincipalType, type ProjectBindingTargetType } from "@paperclipai/shared";
 
 export type ProjectAccessMode = "off" | "shadow" | "enforce";
 
@@ -223,6 +224,72 @@ export function boundEntityPredicate(
   );
 
   return or(not(bindingRowExists), boundToVisibleProject)!;
+}
+
+/**
+ * Of `skillRefs` (id, key or slug, matched the way the runtime resolves them), those that
+ * name a skill bound to projects and share none with the agent's own projects (bound plus
+ * led). An unbound skill is always allowed; an agent with no project can take only unbound ones.
+ */
+export async function skillRefsOutsideAgentProjects(db: Db, companyId: string, agentId: string, skillRefs: string[]): Promise<string[]> {
+  if (skillRefs.length === 0) return [];
+  const skillBindings = await db
+    .select({
+      id: companySkills.id,
+      key: companySkills.key,
+      slug: companySkills.slug,
+      projectId: projectBindings.projectId,
+    })
+    .from(companySkills)
+    .innerJoin(
+      projectBindings,
+      and(
+        eq(projectBindings.companyId, companySkills.companyId),
+        eq(projectBindings.targetType, "skill" satisfies ProjectBindingTargetType),
+        eq(projectBindings.targetId, sql`${companySkills.id}::text`),
+      ),
+    )
+    .where(eq(companySkills.companyId, companyId));
+  if (skillBindings.length === 0) return [];
+
+  const normalizeKey = (value: string) =>
+    value.split("/").map((segment) => normalizeAgentUrlKey(segment)).filter(Boolean).join("/");
+  const refsFor = (ref: string) => {
+    const trimmed = ref.trim();
+    return { trimmed, key: normalizeKey(trimmed), slug: normalizeAgentUrlKey(trimmed) };
+  };
+
+  const [agentBindings, ledProjects] = await Promise.all([
+    db
+      .select({ projectId: projectBindings.projectId })
+      .from(projectBindings)
+      .where(and(
+        eq(projectBindings.companyId, companyId),
+        eq(projectBindings.targetType, "agent" satisfies ProjectBindingTargetType),
+        eq(projectBindings.targetId, agentId),
+      )),
+    db
+      .select({ projectId: projects.id })
+      .from(projects)
+      .where(and(eq(projects.companyId, companyId), eq(projects.leadAgentId, agentId))),
+  ]);
+  const agentProjectIds = new Set([...agentBindings, ...ledProjects].map((row) => row.projectId));
+
+  const projectsBySkill = new Map<string, { id: string; key: string; slug: string; projectIds: Set<string> }>();
+  for (const row of skillBindings) {
+    const entry = projectsBySkill.get(row.id) ?? { id: row.id, key: row.key, slug: row.slug, projectIds: new Set<string>() };
+    entry.projectIds.add(row.projectId);
+    projectsBySkill.set(row.id, entry);
+  }
+  const denied = new Set<string>();
+  for (const ref of skillRefs) {
+    const { trimmed, key, slug } = refsFor(ref);
+    for (const skill of projectsBySkill.values()) {
+      const matches = skill.id === trimmed || (key !== "" && skill.key === key) || (slug !== null && skill.slug === slug);
+      if (matches && ![...skill.projectIds].some((projectId) => agentProjectIds.has(projectId))) denied.add(ref);
+    }
+  }
+  return [...denied].sort();
 }
 
 /**
