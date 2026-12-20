@@ -9,6 +9,7 @@ import {
   connectionIdsUsableByAgent,
   connectorUsableByAgent,
   loadAgentProjectIds,
+  loadStoredRunProjectId,
 } from "../services/connector-project-visibility.js";
 import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
@@ -164,8 +165,30 @@ suite("connector project visibility", () => {
     expect(ids).toEqual(new Set([s.salesConnection.id, s.unboundConnection.id]));
   });
 
+  it("falls back to the project of the run's bound issue when the snapshot has no project", async () => {
+    const s = await setup();
+    const deliveryIssueRun = await db.insert(heartbeatRuns).values({
+      companyId: s.fixture.company.id, agentId: s.fixture.agent.id, invocationSource: "assignment", status: "running",
+      contextSnapshot: { issueId: s.fixture.issue.id },
+    }).returning().then((rows) => rows[0]!);
+    const ids = await discoveredConnectionIds(db, {
+      companyId: s.fixture.company.id, agentId: s.fixture.agent.id, runId: deliveryIssueRun.id, issueId: s.fixture.issue.id,
+    });
+    expect(ids).toEqual(new Set([s.deliveryConnection.id, s.salesConnection.id, s.unboundConnection.id]));
+    expect(await loadStoredRunProjectId(db, {
+      companyId: s.fixture.company.id, agentId: s.fixture.agent.id, runId: deliveryIssueRun.id,
+    })).toBe(s.delivery.id);
+  });
+
+  it("reads no run project for another agent's run", async () => {
+    const s = await setup();
+    expect(await loadStoredRunProjectId(db, {
+      companyId: s.fixture.company.id, agentId: randomUUID(), runId: s.salesRun.id,
+    })).toBeNull();
+  });
+
   describe("when a lookup fails", () => {
-    // select call 1 reads connector bindings; calls 2 and 3 read the agent's projects.
+    // select call 1 reads connector bindings; calls 2 and 3 read the agent's projects; call 4 reads the run.
     function failingOnSelect(failAt: number): Db {
       let calls = 0;
       return new Proxy(db, {
@@ -180,7 +203,7 @@ suite("connector project visibility", () => {
       }) as Db;
     }
 
-    for (const [label, failAt] of [["connector binding", 1], ["agent project", 2]] as const) {
+    for (const [label, failAt] of [["connector binding", 1], ["agent project", 2], ["run context", 4]] as const) {
       it(`rejects in enforce mode when the ${label} lookup fails`, async () => {
         const s = await setup();
         await expect(connectionIdsUsableByAgent(failingOnSelect(failAt), {
