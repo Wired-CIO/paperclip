@@ -35,6 +35,7 @@ import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { SLACK_TOOLS } from "@paperclipai/shared";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { connectionIdsUsableByAgent } from "./connector-project-visibility.js";
 import { executeSlackTool } from "./connectors/slack.js";
 import { githubGuestBotConnectionForSession, githubBotToolsForSession } from "./chat-github-tools.js";
 import { githubChatReviewService } from "./chat-github-reviews.js";
@@ -1476,6 +1477,7 @@ export function createToolGatewayService(
   async function connectedMcpToolsForCompany(
     companyId: string,
     selectedConnectionIds?: string[],
+    agentScope?: { agentId: string; runId: string | null },
   ): Promise<ToolGatewayDescriptor[]> {
     if (selectedConnectionIds?.length === 0) return [];
     // Read each connection and application row once. Selecting them in the
@@ -1537,7 +1539,15 @@ export function createToolGatewayService(
     const connectionRowsById = new Map(
       connectionRows.map((row) => [row.connection.id, row]),
     );
+    const usableConnectionIds = agentScope
+      ? await connectionIdsUsableByAgent(db, {
+          companyId,
+          ...agentScope,
+          connectionIds: [...connectionRowsById.keys()],
+        })
+      : null;
     const rows = catalogRows.flatMap(({ catalogEntry }) => {
+      if (usableConnectionIds && !usableConnectionIds.has(catalogEntry.connectionId)) return [];
       const connectionRow = connectionRowsById.get(catalogEntry.connectionId);
       return connectionRow ? [{ catalogEntry, ...connectionRow }] : [];
     });
@@ -3219,7 +3229,11 @@ export function createToolGatewayService(
   /** Shared connection descriptors and task restrictions; no provider calls. */
   async function connectionToolsForContext(session: ToolGatewaySession): Promise<ToolGatewayDescriptor[]> {
     const guestBotConnection = await measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session));
-    let connectedTools = (await measureRunPhase("connectors.discovery.connections", () => connectedMcpToolsForCompany(session.companyId)))
+    let connectedTools = (await measureRunPhase("connectors.discovery.connections", () => connectedMcpToolsForCompany(
+      session.companyId,
+      undefined,
+      session.agentId ? { agentId: session.agentId, runId: session.runId } : undefined,
+    )))
       .filter(tool => !guestBotConnection || !tool.connectionId || (tool.connectionId === guestBotConnection && tool.providerType === "paperclip_github_chat"));
     const connectionIds = [...new Set(connectedTools.flatMap((tool) => tool.connectionId ? [tool.connectionId] : []))];
     if (connectionIds.length) {
