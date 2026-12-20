@@ -1477,7 +1477,7 @@ export function createToolGatewayService(
   async function connectedMcpToolsForCompany(
     companyId: string,
     selectedConnectionIds?: string[],
-    agentScope?: { agentId: string; runProjectId: string | null },
+    agentScope?: { agentId: string; runId: string | null },
   ): Promise<ToolGatewayDescriptor[]> {
     if (selectedConnectionIds?.length === 0) return [];
     // Read each connection and application row once. Selecting them in the
@@ -3232,7 +3232,7 @@ export function createToolGatewayService(
     let connectedTools = (await measureRunPhase("connectors.discovery.connections", () => connectedMcpToolsForCompany(
       session.companyId,
       undefined,
-      session.agentId ? { agentId: session.agentId, runProjectId: session.projectId } : undefined,
+      session.agentId ? { agentId: session.agentId, runId: session.runId } : undefined,
     )))
       .filter(tool => !guestBotConnection || !tool.connectionId || (tool.connectionId === guestBotConnection && tool.providerType === "paperclip_github_chat"));
     const connectionIds = [...new Set(connectedTools.flatMap((tool) => tool.connectionId ? [tool.connectionId] : []))];

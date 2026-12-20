@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  connectionGrants, createDb, getEmbeddedPostgresTestSupport, heartbeatRuns, issues, projectBindings,
+  type Db, connectionGrants, createDb, getEmbeddedPostgresTestSupport, heartbeatRuns, issues, projectBindings,
   projects, startEmbeddedPostgresTestDatabase, toolCatalogEntries, toolConnections,
 } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
@@ -10,6 +10,7 @@ import {
   connectorUsableByAgent,
   loadAgentProjectIds,
 } from "../services/connector-project-visibility.js";
+import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { createListingFixture, recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 
@@ -145,9 +146,67 @@ suite("connector project visibility", () => {
     process.env.PAPERCLIP_PROJECT_ACCESS_MODE = "shadow";
     const s = await setup();
     const ids = await connectionIdsUsableByAgent(db, {
-      companyId: s.fixture.company.id, agentId: s.fixture.agent.id, runProjectId: s.sales.id,
+      companyId: s.fixture.company.id, agentId: s.fixture.agent.id, runId: s.salesRun.id,
       connectionIds: [s.deliveryConnection.id, s.salesConnection.id, s.unboundConnection.id],
     });
     expect(ids).toEqual(new Set([s.deliveryConnection.id, s.salesConnection.id, s.unboundConnection.id]));
+  });
+
+  it("ignores an issue the caller names when the run stored no context", async () => {
+    const s = await setup();
+    const bareRun = await db.insert(heartbeatRuns).values({
+      companyId: s.fixture.company.id, agentId: s.fixture.agent.id, invocationSource: "on_demand", status: "running",
+      contextSnapshot: {},
+    }).returning().then((rows) => rows[0]!);
+    const ids = await discoveredConnectionIds(db, {
+      companyId: s.fixture.company.id, agentId: s.fixture.agent.id, runId: bareRun.id, issueId: s.fixture.issue.id,
+    });
+    expect(ids).toEqual(new Set([s.salesConnection.id, s.unboundConnection.id]));
+  });
+
+  describe("when a lookup fails", () => {
+    // select call 1 reads connector bindings; calls 2 and 3 read the agent's projects.
+    function failingOnSelect(failAt: number): Db {
+      let calls = 0;
+      return new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop !== "select") return Reflect.get(target, prop, receiver);
+          return (...args: unknown[]) => {
+            calls += 1;
+            if (calls === failAt) throw new Error("lookup failed");
+            return (target.select as (...a: unknown[]) => unknown)(...args);
+          };
+        },
+      }) as Db;
+    }
+
+    for (const [label, failAt] of [["connector binding", 1], ["agent project", 2]] as const) {
+      it(`rejects in enforce mode when the ${label} lookup fails`, async () => {
+        const s = await setup();
+        await expect(connectionIdsUsableByAgent(failingOnSelect(failAt), {
+          companyId: s.fixture.company.id, agentId: s.fixture.agent.id, runId: s.salesRun.id,
+          connectionIds: [s.deliveryConnection.id, s.unboundConnection.id],
+        })).rejects.toThrow("lookup failed");
+      });
+
+      it(`allows everything and warns in shadow mode when the ${label} lookup fails`, async () => {
+        process.env.PAPERCLIP_PROJECT_ACCESS_MODE = "shadow";
+        const s = await setup();
+        const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+        try {
+          const connectionIds = [s.deliveryConnection.id, s.unboundConnection.id];
+          const ids = await connectionIdsUsableByAgent(failingOnSelect(failAt), {
+            companyId: s.fixture.company.id, agentId: s.fixture.agent.id, runId: s.salesRun.id, connectionIds,
+          });
+          expect(ids).toEqual(new Set(connectionIds));
+          expect(warn).toHaveBeenCalledWith(
+            expect.objectContaining({ event: "connector_project_visibility_shadow_error" }),
+            expect.any(String),
+          );
+        } finally {
+          warn.mockRestore();
+        }
+      });
+    }
   });
 });

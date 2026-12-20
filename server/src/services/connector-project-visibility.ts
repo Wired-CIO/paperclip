@@ -1,8 +1,10 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { projectBindings, projects, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issues, projectBindings, projects, type Db } from "@paperclipai/db";
 import type { ProjectBindingTargetType } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { projectAccessMode } from "./project-visibility.js";
+import { runContextSnapshotString } from "./tool-access-policy.js";
 
 /**
  * The one connector visibility rule: connector C is usable by agent A iff C is
@@ -42,6 +44,36 @@ export async function loadAgentProjectIds(db: Db, companyId: string, agentId: st
   return new Set([...bound, ...led].map((row) => row.projectId));
 }
 
+/**
+ * The project of the run's stored context: the heartbeat snapshot's project, else the
+ * project of the run's bound issue. Session creation lets the caller supply an issue or
+ * project when the run stored none, so a caller-supplied value is never used here.
+ */
+export async function loadStoredRunProjectId(
+  db: Db,
+  input: { companyId: string; agentId: string; runId?: string | null },
+): Promise<string | null> {
+  if (!input.runId) return null;
+  const [run] = await db
+    .select({ projectId: runContextSnapshotString("projectId"), issueId: boundRunIssueIdSql() })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, input.runId),
+      eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId),
+    ))
+    .limit(1);
+  if (!run) return null;
+  if (run.projectId) return run.projectId;
+  if (!run.issueId) return null;
+  const [issue] = await db
+    .select({ projectId: issues.projectId })
+    .from(issues)
+    .where(and(eq(issues.id, run.issueId), eq(issues.companyId, input.companyId)))
+    .limit(1);
+  return issue?.projectId ?? null;
+}
+
 /** Projects each connection is bound to. Connections absent from the map are unbound. */
 export async function loadConnectorProjectIds(
   db: Db,
@@ -77,7 +109,7 @@ export async function connectionIdsUsableByAgent(
   input: {
     companyId: string;
     agentId: string;
-    runProjectId?: string | null;
+    runId?: string | null;
     connectionIds: readonly string[];
   },
 ): Promise<Set<string>> {
@@ -87,13 +119,16 @@ export async function connectionIdsUsableByAgent(
   try {
     const bindings = await loadConnectorProjectIds(db, input.companyId, input.connectionIds);
     if (bindings.size === 0) return all;
-    const agentProjectIds = await loadAgentProjectIds(db, input.companyId, input.agentId);
+    const [agentProjectIds, runProjectId] = await Promise.all([
+      loadAgentProjectIds(db, input.companyId, input.agentId),
+      loadStoredRunProjectId(db, input),
+    ]);
     const hidden = input.connectionIds.filter((connectionId) => {
       const connectorProjectIds = bindings.get(connectionId);
       return connectorProjectIds !== undefined && !connectorUsableByAgent({
         connectorProjectIds,
         agentProjectIds,
-        runProjectId: input.runProjectId,
+        runProjectId,
       });
     });
     if (mode === "shadow") {
